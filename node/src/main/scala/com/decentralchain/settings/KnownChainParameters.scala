@@ -14,7 +14,17 @@ object KnownChainParameters {
   val DccTestnetRelaunchGenesis: ByteStr =
     ByteStr.decodeBase58("5be1Fs9oqWGnUt1vVpBDXaJNN583tqic72hFwY9mmMf56n5WevrmwqMzdLSRVdEu7DWGhuQkVL1zhYBn4iuz9DX4").get
 
+  val DccStagenetGenesis: ByteStr =
+    ByteStr.decodeBase58("4omb3tz5oemmS3SeMV23XKziEsmcZkv2bcA9RFfvxAdZuxhFHqrgudX8N3XUbCUrNqQ19qr1TcphPfteiiyNeKEy").get
+
+  val DccMainnetGenesis: ByteStr =
+    ByteStr.decodeBase58("3o8pqCkFtUCyGQNqik8ZWBns7AwBdtLabPVqnbRLneq4ZEfxNYnCpPfwMXpyrN3UpXQ8YSWUhkgvKgJaewaA1Th").get
+
   val byGenesisSignature: Map[ByteStr, Pinned] = Map(
+    // Stagenet (genesis 2026-12-02) and mainnet pin the genesis-height values explicitly: both enforce from genesis,
+    // which equals the code defaults, so a stale or partial config can no longer silently change them.
+    DccStagenetGenesis -> Pinned("DCC stagenet (genesis 2026-12-02)", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
+    DccMainnetGenesis  -> Pinned("DCC mainnet", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
     DccTestnetRelaunchGenesis -> Pinned(
       "DCC testnet (genesis 2026-09-04)",
       hotStuffEquivocationPenaltyHeight = 60000,

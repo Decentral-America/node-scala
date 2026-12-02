@@ -57,4 +57,14 @@ class KnownChainParametersSpecification extends FlatSpec {
     KnownChainParameters.enforce(None, FunctionalitySettings()) shouldBe Right(FunctionalitySettings())
     FunctionalitySettings().finalityHardeningHeight shouldBe 0
   }
+
+  "the stagenet and mainnet genesis" should "be pinned to genesis-height values" in {
+    for (sig <- Seq(KnownChainParameters.DccStagenetGenesis, KnownChainParameters.DccMainnetGenesis)) {
+      KnownChainParameters.enforce(Some(sig), FunctionalitySettings()).map(fs => (fs.hotStuffEquivocationPenaltyHeight, fs.finalityHardeningHeight)) shouldBe Right((0, 0))
+      KnownChainParameters
+        .enforce(Some(sig), FunctionalitySettings(hotStuffEquivocationPenaltyHeight = 5))
+        .left
+        .map(_.contains("conflicts with the value 0")) shouldBe Left(true)
+    }
+  }
 }
