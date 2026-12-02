@@ -23,8 +23,8 @@ object KnownChainParameters {
   val byGenesisSignature: Map[ByteStr, Pinned] = Map(
     // Stagenet (genesis 2026-12-02) and mainnet pin the genesis-height values explicitly: both enforce from genesis,
     // which equals the code defaults, so a stale or partial config can no longer silently change them.
-    DccStagenetGenesis -> Pinned("DCC stagenet (genesis 2026-12-02)", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
-    DccMainnetGenesis  -> Pinned("DCC mainnet", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
+    DccStagenetGenesis        -> Pinned("DCC stagenet (genesis 2026-12-02)", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
+    DccMainnetGenesis         -> Pinned("DCC mainnet", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
     DccTestnetRelaunchGenesis -> Pinned(
       "DCC testnet (genesis 2026-09-04)",
       hotStuffEquivocationPenaltyHeight = 60000,
