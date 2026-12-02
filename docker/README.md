@@ -9,10 +9,14 @@ docker run -d \
   --name dcc-node \
   -p 6869:6869 \
   -p 6868:6868 \
-  -e DCC_NETWORK=MAINNET \
-  ghcr.io/decentral-america/node-scala:mainnet-latest
+  -e DCC_NETWORK=TESTNET \
+  -e DCC_WALLET_PASSWORD=change-me \
+  -e DCC_REST_API_BIND=0.0.0.0 \
+  ghcr.io/decentral-america/node-scala:testnet-latest
 ```
 
+> A wallet password is required: set `DCC_WALLET_PASSWORD` (or mount a config at `/etc/dcc/dcc.conf`). Without either, the container exits with a message instead of crash-looping. `DCC_REST_API_BIND=0.0.0.0` is needed for the published REST port to be reachable from the host.
+>
 > **Port 6869** — REST API (HTTP)  
 > **Port 6868** — P2P node communication
 
@@ -38,6 +42,7 @@ docker run -d \
 | `DCC_NETWORK` | `MAINNET` | Target network: `MAINNET`, `TESTNET`, or `STAGENET` |
 | `DCC_HEAP_SIZE` | `2g` | JVM heap size passed to `-Xmx` |
 | `DCC_LOG_LEVEL` | `DEBUG` | Log verbosity: `OFF`, `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE` |
+| `DCC_REST_API_BIND` | `127.0.0.1` | Address the REST API binds to; use `0.0.0.0` to publish the port |
 | `DCC_WALLET_SEED` | — | Base58-encoded wallet seed (written to `wallet.dat` at startup) |
 | `DCC_WALLET_PASSWORD` | — | Password for the wallet file |
 | `JAVA_OPTS` | — | Additional JVM options (e.g. `-Dlogback.configurationFile=...`) |
@@ -51,7 +56,7 @@ docker run -d \
   --name dcc-node \
   -p 6869:6869 \
   -p 6868:6868 \
-  -v /path/to/node.conf:/etc/decentralchain/node.conf \
+  -v /path/to/node.conf:/etc/dcc/dcc.conf \
   -e DCC_NETWORK=MAINNET \
   ghcr.io/decentral-america/node-scala:mainnet-latest
 ```
@@ -69,12 +74,12 @@ docker run -d \
   --name dcc-node \
   -p 6869:6869 \
   -p 6868:6868 \
-  -v dcc-data:/var/lib/decentralchain \
+  -v dcc-data:/var/lib/dcc \
   -e DCC_NETWORK=MAINNET \
   ghcr.io/decentral-america/node-scala:mainnet-latest
 ```
 
-The node stores its data at `/var/lib/decentralchain` inside the container.
+The node stores its data at `/var/lib/dcc` inside the container.
 
 ---
 
@@ -96,7 +101,7 @@ services:
       DCC_WALLET_SEED: "${DCC_WALLET_SEED}"
       DCC_WALLET_PASSWORD: "${DCC_WALLET_PASSWORD}"
     volumes:
-      - dcc-data:/var/lib/decentralchain
+      - dcc-data:/var/lib/dcc
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:6869/node/status"]
       interval: 30s
