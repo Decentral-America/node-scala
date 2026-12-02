@@ -47,6 +47,14 @@ if [ $# -eq 0 ] && [ -f /etc/dcc/dcc.conf ] ; then
   else
     EXEC_ARGS=("/etc/dcc/dcc.conf")
   fi
+elif [ $# -eq 0 ] ; then
+  if [ "$HAS_SECRETS" = true ] ; then
+    # No config mounted: run on the network defaults, with only the wallet secrets from the environment
+    EXEC_ARGS=("$DCC_SECRETS_CONF")
+  else
+    echo "ERROR: no node configuration. Mount a config at /etc/dcc/dcc.conf or set DCC_WALLET_PASSWORD (and optionally DCC_WALLET_SEED)." >&2
+    exit 64
+  fi
 else
   EXEC_ARGS=("$@")
 fi
