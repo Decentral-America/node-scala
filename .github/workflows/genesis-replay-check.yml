@@ -18,6 +18,11 @@ on:
     - cron: '17 4 * * 1'  # weekly, Monday 04:17 UTC -- a live-network check, not a unit test
   workflow_dispatch:
     inputs:
+      network:
+        description: 'Chain to replay from genesis: testnet (default, the weekly job), mainnet or stagenet'
+        type: choice
+        options: [testnet, mainnet, stagenet]
+        default: testnet
       min-height:
         description: 'Height the fresh replay must reach (empty = live tip - 200, never below 56500)'
         required: false
@@ -31,7 +36,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: genesis-replay-check
+  group: genesis-replay-check-${{ inputs.network || 'testnet' }}
   cancel-in-progress: true
 
 jobs:
@@ -58,7 +63,7 @@ jobs:
         run: .github/scripts/skip-if-unchanged.sh genesis-replay-check.yml 28
 
   replay:
-    name: Fresh-genesis replay vs live testnet
+    name: Fresh-genesis replay (${{ inputs.network || 'testnet' }})
     needs: gate
     if: needs.gate.outputs.run == 'true'
     runs-on: ubuntu-latest
@@ -79,38 +84,75 @@ jobs:
       - name: Build node tarball from pinned Maven Central native deps
         run: sbt --batch verifyDccArtifacts buildTarballsForDocker
 
+      - name: Resolve the network (REST source, config, peers, replay floor)
+        id: net
+        env:
+          NETWORK: ${{ inputs.network || 'testnet' }}
+        run: |
+          set -euo pipefail
+          # Block source decision (ECO-2144): peer sync from the network's own public nodes, not a snapshot.
+          # A snapshot would be trusted state; a peer sync re-applies every block under the candidate code, which is
+          # what a replay must prove. Isolation: miner disabled, scratch wallet, own declared address/port, and only
+          # the listed peers (one outbound sync source, nothing is ever broadcast: the node holds no funds and mines nothing).
+          case "$NETWORK" in
+            testnet)
+              REST=https://testnet-node.decentralchain.io
+              CONF_URL=https://raw.githubusercontent.com/Decentral-America/infra/main/node-config/testnet/dcc.conf
+              PEER_HOST=testnet-node.decentralchain.io; PEER_PORT=6868; FLOOR=56500 ;;
+            mainnet)
+              REST=https://mainnet-node.decentralchain.io
+              CONF_URL=
+              PEER_HOST=mainnet-node.decentralchain.io; PEER_PORT=6868; FLOOR=1 ;;
+            stagenet)
+              echo "::error::stagenet has no public peers yet (ECO-2108); dispatch it once the validators exist"; exit 1 ;;
+          esac
+          { echo "rest=$REST"; echo "conf_url=$CONF_URL"; echo "peer_host=$PEER_HOST"; echo "peer_port=$PEER_PORT"; echo "floor=$FLOOR"; echo "network=$NETWORK"; } >> "$GITHUB_OUTPUT"
+
       - name: Resolve the replay target
         id: target
         env:
           MIN_HEIGHT_INPUT: ${{ inputs.min-height }}
+          REST: ${{ steps.net.outputs.rest }}
+          FLOOR: ${{ steps.net.outputs.floor }}
         run: |
           set -euo pipefail
-          TIP=$(curl -fsS --max-time 15 https://testnet-node.decentralchain.io/blocks/height | jq -r .height)
+          TIP=$(curl -fsS --max-time 15 "$REST/blocks/height" | jq -r .height)
           TARGET="${MIN_HEIGHT_INPUT:-$((TIP - 200))}"
-          if [ "$TARGET" -lt 56500 ]; then TARGET=56500; fi
+          if [ "$TARGET" -lt "$FLOOR" ]; then TARGET=$FLOOR; fi
           echo "target=$TARGET" >> "$GITHUB_OUTPUT"
           echo "Live tip $TIP; replay target $TARGET" | tee -a "$GITHUB_STEP_SUMMARY"
 
-      - name: Prepare a fresh-genesis testnet config (miner disabled, no self-collision)
+      - name: Prepare a fresh-genesis config (miner disabled, no self-collision)
+        env:
+          NETWORK: ${{ steps.net.outputs.network }}
+          CONF_URL: ${{ steps.net.outputs.conf_url }}
+          PEER_HOST: ${{ steps.net.outputs.peer_host }}
+          PEER_PORT: ${{ steps.net.outputs.peer_port }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/replay-scratch
-          curl -sf -o /tmp/replay-scratch/dcc.conf https://raw.githubusercontent.com/Decentral-America/infra/main/node-config/testnet/dcc.conf
-          PEER_IP=$(getent hosts testnet-node.decentralchain.io | awk '{print $1; exit}')
-          test -n "$PEER_IP" || { echo "::error::could not resolve testnet-node.decentralchain.io"; exit 1; }
-          echo "Replay peer: $PEER_IP:6868"
-          PEER_IP="$PEER_IP" python3 - <<'PYEOF'
+          if [ -n "$CONF_URL" ]; then
+            curl -sf -o /tmp/replay-scratch/dcc.conf "$CONF_URL"
+          else
+            # No published node config for this network: use the repo's own network config.
+            cp "node/decentralchain-$NETWORK.conf" /tmp/replay-scratch/dcc.conf
+          fi
+          PEER_IP=$(getent hosts "$PEER_HOST" | awk '{print $1; exit}')
+          test -n "$PEER_IP" || { echo "::error::could not resolve $PEER_HOST"; exit 1; }
+          echo "Replay peer: $PEER_IP:$PEER_PORT"
+          PEER="$PEER_IP:$PEER_PORT" python3 - <<'PYEOF'
           import os, re
           p = "/tmp/replay-scratch/dcc.conf"
           s = open(p).read()
-          peer = os.environ["PEER_IP"] + ":6868"
+          peer = os.environ["PEER"]
+          # declared-address is optional (the repo network configs have none); known-peers and miner are required.
+          s = re.sub(r'declared-address = "[^"]*"', 'declared-address = "127.0.0.1:16868"', s, count=1)
           for pattern, repl in [
-              (r'declared-address = "[^"]*"', 'declared-address = "127.0.0.1:16868"'),
               (r'known-peers = \[[^\]]*\]', f'known-peers = ["{peer}"]'),
               (r'miner \{\n(\s*)enable = yes', r'miner {\n\1enable = false'),
           ]:
               s, n = re.subn(pattern, repl, s, count=1)
-              assert n == 1, f"dcc.conf drifted: no match for {pattern!r}"
+              assert n == 1, f"config drifted: no match for {pattern!r}"
           open(p, "w").write(s)
           PYEOF
           printf '\ndcc.wallet.seed = "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uxUx"\ndcc.wallet.password = "ci-scratch-only"\ndcc.rest-api.bind-address = "0.0.0.0"\n' >> /tmp/replay-scratch/dcc.conf
