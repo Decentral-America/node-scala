@@ -1,0 +1,50 @@
+name: Windows and macOS build
+# ECO-2111: the main CI (ci.yml) is Linux only. This workflow compiles the node and stages the launcher on Windows
+# and macOS so a file name or launcher that only breaks there (ECO-404, ECO-405) is caught. It is deliberately NOT a
+# required check; promote it once it has been green on main for a while.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+    paths:
+      - 'node/build.sbt'
+      - 'node/src/package/**'
+      - 'node/src/main/resources/**'
+      - 'project/**'
+      - '.github/workflows/portability.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: portability-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  build:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@1bcf9fb12cf4aa7d266a90ae39939e61372fe520  # v5.4.0
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'sbt'
+      - uses: sbt/setup-sbt@af116cce31c00823d3903ce687f9cda3a4f19f1b  # v1.2.1
+      - name: Compile and stage the node launcher
+        shell: bash
+        run: sbt --batch node/compile node/Universal/stage
+      - name: node.bat classpath line fits cmd.exe (8191 characters)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          max=$(awk '{ if (length($0) > m) m = length($0) } END { print m }' node/target/universal/stage/bin/node.bat)
+          echo "longest node.bat line: $max"
+          test "$max" -lt 8191
