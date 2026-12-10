@@ -4,7 +4,20 @@
 > the threat scenarios to probe, the code surface, and the evidence already produced — so the audit can
 > start from a known baseline instead of rediscovering it.
 >
-> **Status of the thing being audited (re-baselined 2026-10-19):** **Ready for audit against release
+> **Finality is advisory (read first).** On testnet, HotStuff finality (`dcc.hotstuff.authoritative = true`)
+> is **advisory, not enforcing**: it reports a finalized height but no rollback path refuses to go below it
+> (audit AUD-186 / F-1, detail below). Nobody should treat a finalized height as a guarantee against a reorg.
+> This is documented, not fixed, and it is not acceptable for the mainnet bar until an enforcing design is
+> built and audited.
+>
+> **Status of the thing being audited (re-baselined 2026-12-02 on `v1.8.3`):** the audit target is the
+> release being promoted, currently `v1.8.3` (`6890b972f5` on `main`); ECO-2112 re-tags this line when the
+> next node release is cut. Changes since the `v1.8.0` baseline below: `v1.8.1` (groth16 0.2.1.2, curve25519
+> 1.0.1, GPL notice), `v1.8.2` (HotStuff forfeiture supply accounting, #92/#94; extension and challenge block
+> validation against the referenced block, #93) and `v1.8.3` (libbrotli1 CVE fix in the node image, #95).
+> Everything below still describes the audit scope; the `v1.8.0` baseline text that follows is kept for history.
+>
+> **Previous baseline (2026-10-19): ready for audit against release
 > `v1.8.0`** (`762c3a7c24` on `main`; the tag points at that commit). Consensus-relevant changes since the
 > previous baseline `9c49632398`: epoch hand-off (#66), pacemaker restart (#67), self-vote period boundary
 > (#74), HotStuff equivocation penalty at `hotStuffEquivocationPenaltyHeight` (#77), and the 2026-10-18
