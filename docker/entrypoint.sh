@@ -47,6 +47,10 @@ if [ $# -eq 0 ] && [ -f /etc/dcc/dcc.conf ] ; then
   else
     EXEC_ARGS=("/etc/dcc/dcc.conf")
   fi
+elif [ $# -eq 0 ] ; then
+  # Secrets alone are not enough: the built-in chain definitions are not the DecentralChain networks
+  echo "ERROR: no node configuration. Mount the network config (node/decentralchain-<network>.conf) at /etc/dcc/dcc.conf." >&2
+  exit 64
 else
   EXEC_ARGS=("$@")
 fi
