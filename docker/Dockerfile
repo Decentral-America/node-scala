@@ -1,5 +1,5 @@
 # renovate: image=eclipse-temurin tag=25-jre-noble
-ARG baseImage=eclipse-temurin:25-jre-noble@sha256:3f2223fe04b750aa5a8179e29b5c9a1ddf7665fc9bb08bfe11ad01d143bc13a5
+ARG baseImage=eclipse-temurin:25-jre-noble@sha256:22979b66470fe2b26bfe2716793388ddcc131cc6965772f1d0383c8154138fdd
 FROM $baseImage
 
 ARG TARGETARCH
@@ -21,10 +21,10 @@ ENV DCC_NETWORK=mainnet
 
 SHELL ["/bin/bash", "-c"]
 
-# Install wget for downloading runtime JARs. libbrotli1 is named so that the digest-pinned base's
-# vulnerable 1.1.0-2build2 is upgraded to the Ubuntu security fix (CVE-2026-111497, 1.1.0-2ubuntu0.1);
-# drop it once the pinned base image already carries the fixed version.
-RUN apt-get update && apt-get install -y --no-install-recommends wget libbrotli1 && rm -rf /var/lib/apt/lists/*
+# Install wget for downloading runtime JARs. libc6, libc-bin and locales are named so that the digest-pinned
+# base's vulnerable 2.39-0ubuntu8.12 is upgraded to the Ubuntu security fix (CVE-2026-136270, 2.39-0ubuntu8.13);
+# drop them once the pinned base image already carries the fixed version.
+RUN apt-get update && apt-get install -y --no-install-recommends wget libc6 libc-bin locales && rm -rf /var/lib/apt/lists/*
 
 # Node files
 ENV WVDATA=/var/lib/dcc
