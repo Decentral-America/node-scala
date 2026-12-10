@@ -155,7 +155,7 @@ jobs:
               assert n == 1, f"config drifted: no match for {pattern!r}"
           open(p, "w").write(s)
           PYEOF
-          printf '\ndcc.wallet.seed = "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uxUx"\ndcc.wallet.password = "ci-scratch-only"\ndcc.rest-api.bind-address = "0.0.0.0"\n' >> /tmp/replay-scratch/dcc.conf
+          printf '\ndcc.wallet.seed = "4uQeVj5tqViQh7yWWGStvkEG1Zmhx6uxUx"\ndcc.wallet.password = "ci-scratch-only"\ndcc.rest-api.bind-address = "0.0.0.0"\ndcc.directory = "/tmp/replay-data"\n' >> /tmp/replay-scratch/dcc.conf
 
       - name: Extract build
         run: |
@@ -184,6 +184,8 @@ jobs:
             HEIGHT=$(curl -s --max-time 5 http://localhost:6869/blocks/height 2>/dev/null | grep -o '[0-9]*' || echo 0)
             if [ "${HEIGHT:-0}" -ge "$MIN_HEIGHT" ]; then
               echo "Reached height $HEIGHT (>= $MIN_HEIGHT) in $(( (SECONDS - START) / 60 )) min." | tee -a "$GITHUB_STEP_SUMMARY"
+              # Sizing for the replay server (docs/MAINNET-REPLAY.md).
+              echo "Sizing: height=$HEIGHT seconds=$((SECONDS - START)) data=$(du -sm /tmp/replay-data | cut -f1)MB" | tee -a "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             if grep -q "InvalidStateHash" /tmp/replay.log; then

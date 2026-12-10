@@ -20,17 +20,22 @@ without touching real mainnet. Decision context: `MAINNET-BAR-PLAN.md` D-1 (repl
 - **Network identity:** it uses mainnet's real chain id and genesis (that is what is being replayed); it is isolated by
   holding no keys and never producing, not by a different network name.
 
-## Sizing (estimate, replace after a rehearsal)
-- Testnet replay, GitHub runner (4 vCPU, 16 GB): ~195,000 blocks in 5 minutes (run 46452861749, 2026-11-30).
-- Mainnet tip on 2026-12-02: height 2,599,819 (`/blocks/height`), node `DCC v1.3.5`. Linear extrapolation ~65 minutes if
-  blocks are comparable; older mainnet blocks may carry more transactions, so budget **3 hours** and set the job
-  `timeout-minutes` accordingly.
-- Disk: not measured. Plan 100 GB for the RocksDB state plus logs until a real run gives the number.
+## Sizing (measured on testnet)
+Rehearsal on 2026-12-10, run 48661694648, GitHub `ubuntu-latest` runner, peer sync from the public testnet node:
+
+| measure | testnet result |
+|---|---|
+| height reached | 223,677 |
+| replay time | 497 s (about 450 blocks/s) |
+| data directory | 382 MB (about 1.7 KB per block) |
+
+Linear extrapolation to mainnet (height 2,599,819 on 2026-12-02): about 1.6 hours and 4.5 GB. Treat both as floors: mainnet
+blocks carry more transactions than testnet's. Budget **3 hours** and **100 GB** of disk until a mainnet run gives real
+numbers. The job prints a `Sizing:` line on every successful run.
 
 ## Not done yet
-- **Rehearsal against a scratch chain and a measured sizing run** were not performed. From the machine that prepared
-  this change the five mainnet seed peers in `decentralchain-mainnet.conf` and `mainnet-node.decentralchain.io:6868`
-  did not accept P2P connections (REST on 443 works), so a peer sync from outside is unverified. The operators of those
-  nodes must allow the replay host, or the exporter/`Importer` fallback must be used.
+- **No mainnet replay has succeeded.** The 2026-12-02 run (46936273135) stayed at height 1: the peer kept closing the
+  connection. The operators of the mainnet nodes must allow the replay host, or the exporter/`Importer` fallback must be
+  used.
 - The live mainnet still runs v1.3.5, so the replay checks the candidate against the legacy chain's history; a
   failure there is exactly the signal wanted but needs triage by a consensus owner.
