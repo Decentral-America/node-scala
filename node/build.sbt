@@ -39,8 +39,9 @@ inConfig(Compile)(
   )
 )
 
-// Adds "$lib_dir/*" to app_classpath in the executable file, this is needed for extensions
-scriptClasspath += "*"
+// Use only the "$lib_dir/*" wildcard in the launchers: it covers every jar in lib/ (extensions too) and keeps the
+// classpath line in bin/node.bat far below cmd.exe's 8191-character limit (listing each of the ~117 jars did not).
+scriptClasspath := Seq("*")
 
 bashScriptExtraDefines +=
   """# Workaround to ignore the -h option
