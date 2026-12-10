@@ -4,18 +4,21 @@ Run a full DecentralChain blockchain node using Docker. The image supports all t
 
 ## Quick start
 
+From a checkout of this repository:
+
 ```sh
 docker run -d \
   --name dcc-node \
   -p 6869:6869 \
   -p 6868:6868 \
+  -v "$PWD/node/decentralchain-testnet.conf:/etc/dcc/dcc.conf:ro" \
   -e DCC_NETWORK=TESTNET \
   -e DCC_WALLET_PASSWORD=change-me \
   -e DCC_REST_API_BIND=0.0.0.0 \
   ghcr.io/decentral-america/node-scala:testnet-latest
 ```
 
-> A wallet password is required: set `DCC_WALLET_PASSWORD` (or mount a config at `/etc/dcc/dcc.conf`). Without either, the container exits with a message instead of crash-looping. `DCC_REST_API_BIND=0.0.0.0` is needed for the published REST port to be reachable from the host.
+> A network config is required at `/etc/dcc/dcc.conf` (`node/decentralchain-mainnet.conf`, `-testnet.conf` or `-stagenet.conf`); without one the container exits with code 64. `DCC_NETWORK` alone selects a built-in chain definition that is not the DecentralChain network. A wallet password is also required. `DCC_REST_API_BIND=0.0.0.0` is needed for the published REST port to be reachable from the host.
 >
 > **Port 6869** — REST API (HTTP)  
 > **Port 6868** — P2P node communication
@@ -49,14 +52,14 @@ docker run -d \
 
 ### Via mounted config file
 
-Override any setting by mounting a custom HOCON configuration file:
+Override any setting by editing a copy of the network config and mounting it:
 
 ```sh
 docker run -d \
   --name dcc-node \
   -p 6869:6869 \
   -p 6868:6868 \
-  -v /path/to/node.conf:/etc/dcc/dcc.conf \
+  -v "$PWD/node/decentralchain-mainnet.conf:/etc/dcc/dcc.conf:ro" \
   -e DCC_NETWORK=MAINNET \
   ghcr.io/decentral-america/node-scala:mainnet-latest
 ```
@@ -75,7 +78,9 @@ docker run -d \
   -p 6869:6869 \
   -p 6868:6868 \
   -v dcc-data:/var/lib/dcc \
+  -v "$PWD/node/decentralchain-mainnet.conf:/etc/dcc/dcc.conf:ro" \
   -e DCC_NETWORK=MAINNET \
+  -e DCC_WALLET_PASSWORD \
   ghcr.io/decentral-america/node-scala:mainnet-latest
 ```
 
@@ -102,6 +107,7 @@ services:
       DCC_WALLET_PASSWORD: "${DCC_WALLET_PASSWORD}"
     volumes:
       - dcc-data:/var/lib/dcc
+      - ./node/decentralchain-mainnet.conf:/etc/dcc/dcc.conf:ro
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:6869/node/status"]
       interval: 30s

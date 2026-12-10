@@ -45,6 +45,7 @@ docker run -d \
   -p 6868:6868 \
   -p 6869:6869 \
   -v dcc-data:/var/lib/dcc \
+  -v "$PWD/node/decentralchain-mainnet.conf:/etc/dcc/dcc.conf:ro" \
   -e DCC_NETWORK=mainnet \
   -e DCC_HEAP_SIZE=4g \
   -e DCC_WALLET_SEED="$DCC_WALLET_SEED" \
