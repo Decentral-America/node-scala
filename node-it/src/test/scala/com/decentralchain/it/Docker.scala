@@ -348,6 +348,9 @@ class Docker(
           .withExposedPorts(exposedPorts)
           .withHostConfig(hostConfig)
           .withEnv(envs.asJava)
+          // The image refuses to start with neither a mounted /etc/dcc/dcc.conf nor an argument (ECO-403).
+          // Tests configure nodes through JAVA_OPTS, so pass an empty config file.
+          .withCmd("/dev/null")
           .exec()
         Option(r.getWarnings).toSeq.flatMap(_.toSeq).foreach(log.warn(_))
         r.getId
