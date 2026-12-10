@@ -43,4 +43,18 @@ class NetworkDefaultsSpecification extends FlatSpec {
     cfg.getInt("dcc.network.port") shouldBe 6868
     UnknownConfigKeys.check(cfg) shouldBe Right(Seq.empty)
   }
+
+  "node/decentralchain-stagenet.conf" should "describe the generated stagenet chain" in {
+    val f   = new File(sys.props.getOrElse("user.dir", ".")).toPath.resolveSibling("decentralchain-stagenet.conf").toFile
+    val alt = new File("node/decentralchain-stagenet.conf")
+    val src = if (f.exists()) f else alt
+    val cfg = loadConfig(ConfigFactory.parseFile(src, ConfigParseOptions.defaults().setAllowMissing(false)))
+    val bs  = BlockchainSettings.fromRootConfig(cfg)
+    bs.addressSchemeCharacter shouldBe 'S'
+    bs.genesisSettings.signature shouldBe Some(KnownChainParameters.DccStagenetGenesis)
+    bs.genesisSettings.transactions should have size 5
+    bs.functionalitySettings.hotStuffEquivocationPenaltyHeight shouldBe 0
+    bs.functionalitySettings.finalityHardeningHeight shouldBe 0
+    UnknownConfigKeys.check(cfg) shouldBe Right(Seq.empty)
+  }
 }
