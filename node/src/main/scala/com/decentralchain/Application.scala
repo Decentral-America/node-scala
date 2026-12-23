@@ -773,6 +773,7 @@ class Application(val actorSystem: ActorSystem, val settings: DCCSettings, confi
     messageObserver.endorseBlocks.foreach(
       EndorsementIngress.handler(
         endorsementStorage,
+        selfEndorsementStorage,
         (x, ch) => allChannels.broadcast(x, Some(ch)),
         (ch, reason) => log.warn(s"Dropped an EndorseBlock from $ch: $reason")
       )
