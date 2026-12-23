@@ -347,6 +347,17 @@ class EndorsementStorageSpec extends FreeSpec with EitherValues {
       s.tryCollectFor(expectedEndorsedId, gens(1).addr).flatMap(v => Option.when(v.valid.nonEmpty)(v)) shouldBe None
     }
 
+    // Block validation refuses a voting that names its own carrier as a conflicting endorser.
+    "tryCollectFor never carries a conflicting endorsement of the forger" in {
+      val gens = mkGeneratorSet(3)
+      val s    = selfRound(gens)
+      s.addConflictVote(1).value shouldBe true
+      s.tryCollectFor(expectedEndorsedId, gens(1).addr) shouldBe None
+
+      s.addConflictVote(2).value shouldBe true
+      s.tryCollectFor(expectedEndorsedId, gens(1).addr).value.conflict.map(_.endorserIndex.toInt) shouldBe Seq(2)
+    }
+
     "tryCollectFor by a forger outside the committee keeps every member's endorsement" in {
       val gens = mkGeneratorSet(3)
       val s    = selfRound(gens)

@@ -175,6 +175,27 @@ class BlockAppenderAfterFinalizationSpec extends BaseFinalizationSpec {
     }.run())
   }
 
+  "a commitment by another account only excludes a producer that did not commit" in withDomain(
+    defaultSettings,
+    AddrWithBalance.enoughBalances(committedGenerator1, notCommittedGenerator)
+  ) { d =>
+    d.appendBlock(
+      d.createBlock(
+        version = Block.ProtoBlockVersion,
+        txs = Seq(TxHelpers.commitToGeneration(Height(3), committedGenerator1)),
+        generator = notCommittedGenerator
+      )
+    )
+
+    d.appender.appendBlockWithoutFallback(
+      d.createBlock(version = Block.ProtoBlockVersion, txs = Nil, generator = notCommittedGenerator, strictTime = true)
+    ) should produce("is not allowed to generate a block")
+    d.blockchain.height shouldBe 2
+
+    d.appender.appendBlock(d.createBlock(version = Block.ProtoBlockVersion, txs = Nil, generator = committedGenerator1, strictTime = true))
+    d.blockchain.height shouldBe 3
+  }
+
   "can't append block without microblocks with spending transactions" in withDomain(
     defaultSettings,
     AddrWithBalance.enoughBalances(committedGenerator1, notCommittedGenerator)

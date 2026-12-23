@@ -153,7 +153,7 @@ object EndorsementStorage {
 
         origResult = latestResult
         simulation = currentFilter.simulate(valid.keys, conflict.keySet)
-        newResult <- createVoting(currentFilter, simulation)
+        newResult <- createVoting(currentFilter, simulation, conflict)
         _ = latestResult = newResult
 
         changedFinalizationStatus = newResult.reachedFinalization != origResult.reachedFinalization
@@ -174,19 +174,25 @@ object EndorsementStorage {
         if filter.endorsedId == endorsedId
         forgerIndex = filter.normalizedGeneratorSet.indexWhere(_._1 == forger)
         // simulate() skips `miner` and credits its balance: make the forger the miner of this voting.
-        carrier    = if (forgerIndex >= 0) filter.copy(miner = GeneratorIndex(forgerIndex), isMiner = true) else filter
-        simulation = carrier.simulate(valid.keys, conflict.keySet)
-        if simulation.reachedFinalization || conflict.nonEmpty
-        result <- createVoting(carrier, simulation).toOption
+        carrier = if (forgerIndex >= 0) filter.copy(miner = GeneratorIndex(forgerIndex), isMiner = true) else filter
+        // Block validation refuses a voting that lists its own carrier as conflicting.
+        conflicts  = conflict.removed(forgerIndex)
+        simulation = carrier.simulate(valid.keys, conflicts.keySet)
+        if simulation.reachedFinalization || conflicts.nonEmpty
+        result <- createVoting(carrier, simulation, conflicts).toOption
       } yield result.voting
     }
 
-    private def createVoting(currentFilter: EndorsementFilter, simulationResult: SimulationResult): Either[String, FinalizationResult] = {
+    private def createVoting(
+        currentFilter: EndorsementFilter,
+        simulationResult: SimulationResult,
+        conflicts: immutable.IntMap[BlockEndorsement]
+    ): Either[String, FinalizationResult] = {
       val votingWithoutValid = FinalizationVoting(
         valid = Seq.empty,
         finalizedHeight = currentFilter.finalizedHeight,
         aggregatedEndorsement = None,
-        conflict = (conflict -- latestResult.voting.conflict.map(_.endorserIndex.toInt)).values.toIndexedSeq
+        conflict = (conflicts -- latestResult.voting.conflict.map(_.endorserIndex.toInt)).values.toIndexedSeq
       )
 
       val voting =
