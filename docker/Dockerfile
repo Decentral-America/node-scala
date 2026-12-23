@@ -21,10 +21,11 @@ ENV DCC_NETWORK=mainnet
 
 SHELL ["/bin/bash", "-c"]
 
-# Install wget for downloading runtime JARs. libc6, libc-bin and locales are named so that the digest-pinned
-# base's vulnerable 2.39-0ubuntu8.12 is upgraded to the Ubuntu security fix (CVE-2026-136270, 2.39-0ubuntu8.13);
-# drop them once the pinned base image already carries the fixed version.
-RUN apt-get update && apt-get install -y --no-install-recommends wget libc6 libc-bin locales && rm -rf /var/lib/apt/lists/*
+# Install wget for downloading runtime JARs. The other packages are named so that the digest-pinned base's
+# copies are upgraded to the Ubuntu security fixes: libc6, libc-bin and locales (CVE-2026-136270,
+# 2.39-0ubuntu8.13), login and passwd (CVE-2026-150246, 1:4.13+dfsg1-4ubuntu3.4). Drop each once the pinned
+# base image already carries the fixed version.
+RUN apt-get update && apt-get install -y --no-install-recommends wget libc6 libc-bin locales login passwd && rm -rf /var/lib/apt/lists/*
 
 # Node files
 ENV WVDATA=/var/lib/dcc
