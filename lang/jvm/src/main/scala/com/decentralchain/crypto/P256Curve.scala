@@ -17,7 +17,6 @@ import scala.jdk.CollectionConverters.SeqHasAsJava
 import scala.util.control.NonFatal
 
 object P256Curve extends StrictLogging {
-  private val signaturePool         = ThreadLocal.withInitial(() => Signature.getInstance("SHA256withECDSA", Provider.name))
   private val certPathValidatorPool = ThreadLocal.withInitial(() => CertPathValidator.getInstance("PKIX"))
   private val certificateFactory    = CertificateFactory.getInstance("X.509")
   private val keyFactory            = KeyFactory.getInstance("EC")
@@ -80,7 +79,8 @@ object P256Curve extends StrictLogging {
   }
 
   def verify(message: Array[Byte], signature: Array[Byte], publicKey: Array[Byte]): Either[String, Boolean] = try {
-    val ecdsa = signaturePool.get()
+    // A new instance per call: the result must not depend on earlier calls on this thread.
+    val ecdsa = Signature.getInstance("SHA256withECDSA", Provider.name)
     ecdsa.initVerify(publicKeyFromBytes(publicKey))
     ecdsa.update(message)
     Right(ecdsa.verify(rawToDer(signature)))
