@@ -33,6 +33,23 @@ Linear extrapolation to mainnet (height 2,599,819 on 2026-12-02): about 1.6 hour
 blocks carry more transactions than testnet's. Budget **3 hours** and **100 GB** of disk until a mainnet run gives real
 numbers. The job prints a `Sizing:` line on every successful run.
 
+## Acceptance decision (ECO-2144, 2026-12-18)
+- **Generalised job, block source, isolation:** done (`network` input; peer sync; isolation above).
+- **Rehearsed against a scratch chain:** treated as met by the testnet rehearsal (run 48661694648). Testnet is not a
+  throwaway chain, but the replay node is the same one the mainnet run uses: miner off, scratch wallet, one peer,
+  no keys that matter, so the rehearsal touches nothing real and exercises the same job path end to end. A chain with
+  its own genesis would add no information on peer sync or sizing. This is an interpretation, recorded here so the
+  owner can overrule it.
+- **Sizing from a test run:** met as a floor (testnet extrapolation); the 3 h / 100 GB budget stands until a mainnet run.
+- **Not part of the acceptance criteria:** a successful mainnet replay. It is tracked under "Not done yet".
+
+## Operator checklist to unblock the mainnet run (owner or node operator)
+1. Find why the mainnet node closes inbound connections from the runner (allow-list, connection limit, or a
+   handshake/version mismatch with 1.3.5). Allow the replay host, or give a stable peer address.
+2. Dispatch `genesis-replay-check.yml` with `network = mainnet` and the peer; keep the `Sizing:` line from the log.
+3. If no peer accepts it, use the exporter/`Importer` fallback above from a trusted node.
+4. Replace the 3 h / 100 GB budget with the measured values.
+
 ## Not done yet
 - **No mainnet replay has succeeded.** The 2026-12-02 run (46936273135) stayed at height 1: the peer kept closing the
   connection. The operators of the mainnet nodes must allow the replay host, or the exporter/`Importer` fallback must be

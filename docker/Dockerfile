@@ -1,19 +1,19 @@
 # renovate: image=eclipse-temurin tag=25-jre-noble
-ARG baseImage=eclipse-temurin:25-jre-noble@sha256:22979b66470fe2b26bfe2716793388ddcc131cc6965772f1d0383c8154138fdd
+ARG baseImage=eclipse-temurin:25-jre-noble@sha256:e1f573688f5faf6da5726c0edc3a52bfd8b160f512532ba3aa5a37a79d5c9ffb
 FROM $baseImage
 
 ARG TARGETARCH
-ARG CORRETTO_VERSION=2.5.0
+ARG CORRETTO_VERSION=2.6.0
 # Must equal project/Dependencies.scala `rocksdbjni` (the version unit tests run against). The
 # linux64 classifier jar carries linux64, aarch64, ppc64le, s390x and riscv64 natives.
 # renovate: datasource=maven depName=org.rocksdb:rocksdbjni
-ARG ROCKSDB_VERSION=10.10.1.1
+ARG ROCKSDB_VERSION=11.14.0
 # Supply-chain pinning: SHA-256 hashes verified from Maven Central at release time.
 # Update alongside CORRETTO_VERSION.
-ARG CORRETTO_AMD64_SHA256=94e92977ee52af1f50cf6744684c214f300e668ee6e1793be1802b209543dc9f
-ARG CORRETTO_ARM64_SHA256=e03899f5cc33de706b5059a62107b5a3262dd2816d4295d998f0fb843db0c80d
+ARG CORRETTO_AMD64_SHA256=78ac30290cd88e3db2d634a11664cf881c8155ea44ae989f2c399e0497a19fc7
+ARG CORRETTO_ARM64_SHA256=e874e64c657c1ea3a1e5d15ffe20d7960010959e0867a659759ec8a4369551ef
 # Maven Central publishes only SHA-1 for rocksdbjni; update alongside ROCKSDB_VERSION.
-ARG ROCKSDB_LINUX64_SHA1=66a72fcc4d62abc56dc9cd7d6c0977488954f939
+ARG ROCKSDB_LINUX64_SHA1=a2fc9c32df6000aaae9f8266a5bd5eb161d6f4c2
 
 ENV DCC_LOG_LEVEL=INFO
 ENV DCC_HEAP_SIZE=2g
@@ -23,9 +23,9 @@ SHELL ["/bin/bash", "-c"]
 
 # Install wget for downloading runtime JARs. The other packages are named so that the digest-pinned base's
 # copies are upgraded to the Ubuntu security fixes: libc6, libc-bin and locales (CVE-2026-136270,
-# 2.39-0ubuntu8.13), login and passwd (CVE-2026-150246, 1:4.13+dfsg1-4ubuntu3.4). Drop each once the pinned
-# base image already carries the fixed version.
-RUN apt-get update && apt-get install -y --no-install-recommends wget libc6 libc-bin locales login passwd && rm -rf /var/lib/apt/lists/*
+# 2.39-0ubuntu8.14), login and passwd (CVE-2026-150246, 1:4.13+dfsg1-4ubuntu3.4), dpkg and perl-base (Ubuntu security updates).
+# Drop each once the pinned base image already carries the fixed version.
+RUN apt-get update && apt-get install -y --no-install-recommends wget libc6 libc-bin locales login passwd dpkg perl-base && rm -rf /var/lib/apt/lists/*
 
 # Node files
 ENV WVDATA=/var/lib/dcc
