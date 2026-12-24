@@ -1,7 +1,7 @@
 # To build: docker build -t ghcr.io/decentral-america/ride-runner:latest -f docker/Dockerfile docker
 # JDK for now, because I need jmap, e.g. ijmap -dump:format=b,file=heap-dump.hprof
 # renovate: image=eclipse-temurin tag=25-jdk-noble
-FROM eclipse-temurin:25-jdk-noble@sha256:76dfe92b7a1af973928c04cf9be0d682120d88ece81a830755e093d062222309
+FROM eclipse-temurin:25-jdk-noble@sha256:4b8048a40721206a8880e8cd3a6a699fb3d94be4afb5c8ff587bbd8b303149a1
 
 SHELL ["/bin/bash", "-c"]
 
@@ -12,8 +12,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends wget unzip gosu
 
 # async profiler
 # /usr/local/async-profiler/build/libasyncProfiler.so
-ENV ASYNCPROF_VERSION=4.4
-ENV ASYNCPROF_SHA256=1233f26fc95753e75ce32733bbcaf8f0bedc2c098b0e798af87935b08a63b24e
+ENV ASYNCPROF_VERSION=4.6
+ENV ASYNCPROF_SHA256=1e79ed54d8952889a2e74f993d22ee925e3322460d4f37a2ed95bfb88585da36
 RUN export ASYNCPROF_ARCHIVE="async-profiler-${ASYNCPROF_VERSION}-linux-x64.tar.gz"; \
     wget --quiet "https://github.com/async-profiler/async-profiler/releases/download/v${ASYNCPROF_VERSION}/${ASYNCPROF_ARCHIVE}" -P /tmp/ && \
       echo "${ASYNCPROF_SHA256}  /tmp/${ASYNCPROF_ARCHIVE}" | sha256sum -c - && \
