@@ -10,7 +10,9 @@ object Dependencies {
   // patch already applied at 4.2.15.Final.
   private def nettyModule(module: String) = "io.netty" % s"netty-$module" % "4.2.22.Final"
 
-  val gProtoVersion = "4.37.1"
+  // Held together with the ScalaPB pin in project/plugins.sbt: newer releases change which byte
+  // strings the message parsers accept, so bumping them needs a coordinated network upgrade.
+  val gProtoVersion = "4.36.2"
   val gProto        = "com.google.protobuf" % "protobuf-java" % Dependencies.gProtoVersion
   val overrides     = Def.setting(
     Seq(

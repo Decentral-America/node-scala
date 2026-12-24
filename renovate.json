@@ -99,6 +99,11 @@
       "description": "Not resolvable by the sbt/github-tags datasources (Scala-2-only stub, sbt-1 plugin path, renamed action repo); updated by hand",
       "matchPackageNames": ["org.scala-js:scalajs-stubs", "org.xerial.sbt:sbt-sonatype", "ScalableCapital/action-surefire-report"],
       "enabled": false
+    },
+    {
+      "description": "Parser acceptance rules are consensus relevant; bump only with a coordinated network upgrade",
+      "matchPackageNames": ["com.google.protobuf:*", "com.thesamet.scalapb:*", "com.thesamet:sbt-protoc"],
+      "enabled": false
     }
   ],
   "vulnerabilityAlerts": {

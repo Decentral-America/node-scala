@@ -1,7 +1,7 @@
 // Should go before Scala.js
-addSbtPlugin("com.thesamet" % "sbt-protoc" % "1.1.0")
+addSbtPlugin("com.thesamet" % "sbt-protoc" % "1.0.8")
 
-libraryDependencies += "com.thesamet.scalapb" %% "compilerplugin" % "1.0.0"
+libraryDependencies += "com.thesamet.scalapb" %% "compilerplugin" % "1.0.0-alpha.6"
 
 Seq(
   "com.github.sbt"     % "sbt-git"                   % "3.0.0",
