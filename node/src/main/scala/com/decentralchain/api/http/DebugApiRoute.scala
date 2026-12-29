@@ -171,17 +171,7 @@ case class DebugApiRoute(
   }
 
   def configInfo: Route = (path("configInfo") & get & parameter("full".as[Boolean])) { full =>
-    // Redact sensitive fields before returning
-    val redactedConfig = if (full) {
-      val redacted    = fullConfig.as[JsObject]
-      val dccObj      = (redacted \ "dcc").asOpt[JsObject].getOrElse(Json.obj())
-      val redactedDcc = dccObj
-        .transform((__ \ "wallet").json.prune)
-        .getOrElse(dccObj)
-        .transform((__ \ "rest-api" \ "api-key-hash").json.prune)
-        .getOrElse(dccObj)
-      redacted ++ Json.obj("dcc" -> redactedDcc)
-    } else dccConfig
+    val redactedConfig = DebugApiRoute.redactSecrets(if (full) fullConfig else dccConfig)
     complete(redactedConfig)
   }
 
@@ -290,6 +280,20 @@ case class DebugApiRoute(
 }
 
 object DebugApiRoute {
+  // Config names whose values must never leave the node. A match drops the whole value, including a subtree.
+  private val SecretConfigName = "(?i).*(wallet|seed|password|secret|token|private-?keys?|api-?key|bls-?key).*".r
+
+  /** Removes secrets from a rendered config. `command` is `sun.java.command`, which repeats any `-D` option. */
+  def redactSecrets(config: JsValue, path: List[String] = Nil): JsValue = config match {
+    case JsObject(fields) =>
+      JsObject(fields.collect {
+        case (name, value) if !SecretConfigName.matches(name) && (name :: path) != List("command", "java", "sun") =>
+          name -> redactSecrets(value, name :: path)
+      })
+    case JsArray(values) => JsArray(values.map(redactSecrets(_, path)))
+    case other           => other
+  }
+
   implicit val assetsFormat: Format[Map[ByteStr, Long]] = Format[Map[ByteStr, Long]](
     {
       case JsObject(m) =>

@@ -85,6 +85,27 @@ class CommonAccountApiSpec extends FreeSpec with WithDomain with BlocksTransacti
     }
   }
 
+  "Data stream key pattern" - {
+    // Backtracks far past the per-key read budget on a key made of one repeated letter.
+    val slowPattern = "(.*a){8}x"
+    val entry       = StringDataEntry("a" * 40, "test")
+
+    "stops a pathological pattern on liquid and persisted entries" in {
+      val acc = TxHelpers.signer(1)
+      withDomain(RideV4, AddrWithBalance.enoughBalances(acc)) { d =>
+        def keys(pattern: String): Seq[String] = d.accountsApi.dataStream(acc.toAddress, Some(pattern)).map(_.key).toListL.runSyncUnsafe()
+
+        d.appendBlock(TxHelpers.dataEntry(acc, entry))
+        an[IllegalStateException] should be thrownBy keys(slowPattern)
+        keys("a+") shouldBe Seq(entry.key)
+
+        d.appendBlock()
+        an[IllegalStateException] should be thrownBy keys(slowPattern)
+        keys("a+") shouldBe Seq(entry.key)
+      }
+    }
+  }
+
   "Dcc distribution" - {
     "height is taken into account" in pending
     "balances only present in diff are not ignored" in pending

@@ -109,7 +109,7 @@ object CommonAccountsApi {
       val pattern         = regex.map(_.r.pattern)
       val entriesFromDiff = compositeBlockchain().snapshot.accountData
         .get(address)
-        .fold(Array.empty[DataEntry[?]])(_.filter { case (k, _) => pattern.forall(_.matcher(k).matches()) }.values.toArray.sortBy(_.key))
+        .fold(Array.empty[DataEntry[?]])(_.filter { case (k, _) => keyMatches(pattern, k) }.values.toArray.sortBy(_.key))
 
       rdb.db.resourceObservable.flatMap { dbResource =>
         dbResource.get(Keys.addressId(address)).fold(Observable.fromIterable(entriesFromDiff)) { addressId =>
@@ -131,6 +131,28 @@ object CommonAccountsApi {
       blockchain.leaseDetails(leaseId).map(LeaseInfo.fromLeaseDetails(leaseId, _))
   }
 
+  // The pattern comes from the API caller, and a backtracking regex can take exponential time on a short key.
+  // The regex engine reads its input through charAt, so limiting the reads per key bounds the work.
+  private val MaxReadsPerKey = 1000000
+
+  private final class BoundedCharSequence(value: String) extends CharSequence {
+    private var reads = 0
+
+    override def length(): Int = value.length
+
+    override def charAt(index: Int): Char = {
+      reads += 1
+      if (reads > MaxReadsPerKey) throw new IllegalStateException("Key pattern is too expensive to evaluate")
+      value.charAt(index)
+    }
+
+    override def subSequence(start: Int, end: Int): CharSequence = value.subSequence(start, end)
+    override def toString: String                                = value
+  }
+
+  private def keyMatches(pattern: Option[Pattern], key: String): Boolean =
+    pattern.forall(_.matcher(new BoundedCharSequence(key)).matches())
+
   private class AddressDataIterator(
       db: DBResource,
       addressId: AddressId,
@@ -145,8 +167,6 @@ object CommonAccountsApi {
 
     private var nextIndex                         = 0
     private var nextDbEntry: Option[DataEntry[?]] = None
-
-    private def matches(dataKey: String): Boolean = pattern.forall(_.matcher(dataKey).matches())
 
     @tailrec
     private def doComputeNext(iter: RocksIterator): DataEntry[?] =
@@ -179,7 +199,7 @@ object CommonAccountsApi {
             }
           } else {
             val dataKey = new String(iter.key().drop(prefix.length), StandardCharsets.UTF_8)
-            if (matches(dataKey)) {
+            if (keyMatches(pattern, dataKey)) {
               nextDbEntry = Option(iter.value()).map { arr =>
                 Keys.data(addressId, dataKey).parse(arr).entry
               }
