@@ -1,6 +1,6 @@
 package com.decentralchain.http
 
-import com.typesafe.config.ConfigObject
+import com.typesafe.config.{ConfigFactory, ConfigObject}
 import com.decentralchain.*
 import com.decentralchain.account.KeyPair
 import com.decentralchain.api.http.ApiError.ApiKeyNotValid
@@ -53,7 +53,24 @@ class DebugApiRouteSpec
     restAPISettings = restAPISettings
   )
 
-  private val configObject: ConfigObject = settings.config.root()
+  private val canaries = Seq(
+    "dcc.wallet.seed",
+    "dcc.wallet.password",
+    "dcc.rest-api.api-key-hash",
+    "dcc.miner.private-keys",
+    "dcc.miner.bls-keys",
+    "dcc.canary.password",
+    "dcc.canary.nested.seed",
+    "dcc.canary.client-secret",
+    "dcc.canary.auth-token",
+    "outside.password",
+    "sun.java.command"
+  ).map(path => path -> s"canary-${path.replace('.', '-')}")
+
+  private val configObject: ConfigObject = ConfigFactory
+    .parseString(canaries.map { case (path, value) => s"""$path = "$value"""" }.mkString("\n"))
+    .withFallback(settings.config)
+    .root()
 
   private val richAccount = TxHelpers.signer(905)
 
@@ -98,6 +115,16 @@ class DebugApiRouteSpec
     "requires api-key header" in {
       Get(routePath("/configInfo?full=true")) ~> route should produce(ApiKeyNotValid)
       Get(routePath("/configInfo?full=false")) ~> route should produce(ApiKeyNotValid)
+    }
+
+    "returns no secret with full=true or full=false" in {
+      Seq(true, false).foreach { full =>
+        Get(routePath(s"/configInfo?full=$full")) ~> ApiKeyHeader ~> route ~> check {
+          val body = responseAs[String]
+          body should include("dcc")
+          canaries.foreach { case (_, value) => body should not include value }
+        }
+      }
     }
   }
 
