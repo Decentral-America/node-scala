@@ -381,7 +381,14 @@ object BlockDiffer {
   ): Either[String, Map[Address, Portfolio]] = {
     val empty               = Map.empty[Address, Portfolio].asRight[String]
     lazy val committed      = blockchain.committedGenerators(prevBlockPeriod)
-    val penalizedGenerators = penalizedGeneratorIndexes(blockchain.settings.functionalitySettings, prevBlockHeight, prevBlockVoting)
+    val penalizedGenerators = penalizedGeneratorIndexes(
+      blockchain.settings.functionalitySettings,
+      prevBlockHeight,
+      prevBlockVoting,
+      // Only a previous-period proof needs the previous committee.
+      if (prevBlockVoting.hotstuffConflicts.forall(_.committeeEpoch == prevBlockPeriod.index)) ConflictIndexMapping.Identity
+      else ConflictIndexMapping(blockchain, prevBlockPeriod)
+    )
     penalizedGenerators.foldLeft(empty) {
       case (r @ Left(_), _)      => r
       case (Right(r), generator) =>
@@ -404,14 +411,21 @@ object BlockDiffer {
     * burn `DepositInDcclets` per entry. Before this was shared, the supply side counted only T0 `conflict` entries, so
     * a HotStuff forfeiture debited the balance but left the recorded total supply unchanged.
     */
-  def penalizedGeneratorIndexes(fs: FunctionalitySettings, votingBlockHeight: Height, voting: FinalizationVoting): Seq[GeneratorIndex] =
-    voting.conflict.map(_.endorserIndex) ++
-      (if (votingBlockHeight.toInt >= fs.hotStuffEquivocationPenaltyHeight) voting.hotstuffConflicts.map(p => GeneratorIndex(p.voterIndex))
-       else Seq.empty)
+  def penalizedGeneratorIndexes(
+      fs: FunctionalitySettings,
+      votingBlockHeight: Height,
+      voting: FinalizationVoting,
+      mapping: ConflictIndexMapping
+  ): Seq[GeneratorIndex] =
+    if (votingBlockHeight.toInt >= fs.hotStuffEquivocationPenaltyHeight) mapping.conflictIndexes(voting)
+    else voting.conflict.map(_.endorserIndex)
 
   /** Total DCC burned by the block after `votingBlockHeight`: one generation deposit per penalized generator. */
   def forfeitedDeposits(fs: FunctionalitySettings, votingBlockHeight: Height, voting: Option[FinalizationVoting]): Long =
-    voting.fold(0L)(v => penalizedGeneratorIndexes(fs, votingBlockHeight, v).size.toLong * CommitToGenerationTransaction.DepositInDcclets)
+    // Only the number matters here: a validated block maps every proof to exactly one committee member.
+    voting.fold(0L)(v =>
+      penalizedGeneratorIndexes(fs, votingBlockHeight, v, ConflictIndexMapping.Identity).size.toLong * CommitToGenerationTransaction.DepositInDcclets
+    )
 
   def maybeApplySponsorship(blockchain: Blockchain, sponsorshipEnabled: Boolean, transactionFee: (Asset, Long)): (Asset, Long) =
     transactionFee match {

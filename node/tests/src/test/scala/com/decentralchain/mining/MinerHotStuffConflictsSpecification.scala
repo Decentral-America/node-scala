@@ -175,5 +175,41 @@ class MinerHotStuffConflictsSpecification extends AnyFreeSpec with Matchers {
     "never drops below GenesisBlockHeight even at the chain's genesis" in {
       Miner.clampFinalizedHeight(GenesisBlockHeight, currentHeight = 1) shouldBe GenesisBlockHeight
     }
+
+    "a previous-period proof is folded only when the resolver places its offender in the current committee" in {
+      val p = proof(2, committeeEpoch = epoch - 1)
+      def fold(resolved: Option[Int], excluded: Int => Boolean = neverExcluded, voting: Option[FinalizationVoting] = Some(fv())) =
+        Miner.foldHotStuffConflicts(
+          slashingEnabled = true,
+          pending = Seq(p),
+          voting = voting,
+          forgeHeightPeriodIndex = epoch,
+          alreadyExcluded = excluded,
+          fallbackFinalizedHeight = fallbackHeight,
+          previousPeriodIndex = _ => resolved
+        )
+
+      fold(Some(0)) shouldBe Some(fv(Seq(p)))
+      fold(None) shouldBe Some(fv())
+      // Exclusions apply to the current-committee position (0), not to the proof's own voter index (2).
+      fold(Some(0), excluded = _ == 0) shouldBe Some(fv())
+      fold(Some(0), excluded = _ == 2) shouldBe Some(fv(Seq(p)))
+      val endorsedAsValid = Some(fv().copy(valid = Seq(GeneratorIndex(0))))
+      fold(Some(0), voting = endorsedAsValid) shouldBe endorsedAsValid
+    }
+
+    "a current and a previous-period proof for one generator fold to one" in {
+      val current  = proof(0)
+      val previous = proof(2, committeeEpoch = epoch - 1)
+      Miner.foldHotStuffConflicts(
+        slashingEnabled = true,
+        pending = Seq(current, previous),
+        voting = None,
+        forgeHeightPeriodIndex = epoch,
+        alreadyExcluded = neverExcluded,
+        fallbackFinalizedHeight = fallbackHeight,
+        previousPeriodIndex = _ => Some(0)
+      ) shouldBe Some(FinalizationVoting(Seq.empty, GenesisBlockHeight, None, Seq.empty, Seq(current)))
+    }
   }
 }

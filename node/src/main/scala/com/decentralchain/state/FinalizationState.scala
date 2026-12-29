@@ -13,7 +13,8 @@ case class FinalizationState(
     baseFinalizedHeight: Height = GenesisBlockHeight,
     accFinalizationVoting: Option[FinalizationVoting] = None,
     finalizedHeight: Height = GenesisBlockHeight,
-    parentFinalized: Boolean = false
+    parentFinalized: Boolean = false,
+    proofMapping: ConflictIndexMapping = ConflictIndexMapping.Identity
 ) {
   def append(
       newBlockId: BlockId,
@@ -21,7 +22,7 @@ case class FinalizationState(
       updatedGeneratorSet: GeneratorSet
   ): (updatedState: FinalizationState, accVoting: Option[FinalizationVoting], height: Height) = {
     val newConflictGenerators =
-      newFinalizationVoting.fold(Set.empty[GeneratorIndex])(_.allConflictGeneratorIndexes.toSet)
+      newFinalizationVoting.fold(Set.empty[GeneratorIndex])(proofMapping.conflictIndexes(_).toSet)
     val (updatedParentFinalized, updatedFinalizedHeight) = newFinalizationVoting
       .filterNot(v => parentFinalized && v.conflict.isEmpty && v.hotstuffConflicts.isEmpty)
       .fold((parentFinalized, finalizedHeight)) { _ =>
@@ -32,7 +33,8 @@ case class FinalizationState(
           miner,
           newFinalizationVoting,
           parentHeight,
-          parentFinalized
+          parentFinalized,
+          proofMapping
         )
 
         (
@@ -72,11 +74,13 @@ object FinalizationState extends ScorexLogging {
       conflictGenerators: Set[GeneratorIndex],
       base: Block,
       parentHeight: Height = GenesisBlockHeight,
-      finalizedHeight: Height = GenesisBlockHeight
+      finalizedHeight: Height = GenesisBlockHeight,
+      proofMapping: ConflictIndexMapping = ConflictIndexMapping.Identity
   ): FinalizationState = {
     val miner           = base.header.generator.toAddress
     val baseFv          = base.header.finalizationVoting
-    val parentFinalized = isParentFinalized(base.id(), generatorSet, conflictGenerators, miner, baseFv, parentHeight, finalizedPreviously = false)
+    val parentFinalized =
+      isParentFinalized(base.id(), generatorSet, conflictGenerators, miner, baseFv, parentHeight, finalizedPreviously = false, proofMapping)
     val updatedFinalizedHeight = if (parentFinalized) parentHeight else finalizedHeight
     FinalizationState(
       miner,
@@ -86,7 +90,8 @@ object FinalizationState extends ScorexLogging {
       baseFinalizedHeight = updatedFinalizedHeight,
       accFinalizationVoting = baseFv,
       updatedFinalizedHeight,
-      parentFinalized
+      parentFinalized,
+      proofMapping
     )
   }
 
@@ -99,11 +104,12 @@ object FinalizationState extends ScorexLogging {
       votingBlockMinerAddress: Address,
       voting: Option[FinalizationVoting],
       parentHeight: Height,
-      finalizedPreviously: Boolean
+      finalizedPreviously: Boolean,
+      proofMapping: ConflictIndexMapping
   ): Boolean = generatorSet.nonEmpty && {
     val votedIndexes                              = voting.fold(Seq.empty)(_.valid)
     val votedIndexesSet                           = votedIndexes.toSet
-    val allConflictIndexes                        = knownConflict ++ voting.fold(Set.empty[GeneratorIndex])(_.allConflictGeneratorIndexes.toSet)
+    val allConflictIndexes                        = knownConflict ++ voting.fold(Set.empty[GeneratorIndex])(proofMapping.conflictIndexes(_).toSet)
     val (totalBalance, endorsedBalance, minerIdx) = generatorSet.foldLeft((BigInt(0), BigInt(0), -1)) {
       case (orig @ (totalBalance, endorsedBalance, minerIdx), x) =>
         val gi = x.index

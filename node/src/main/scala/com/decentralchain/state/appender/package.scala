@@ -8,6 +8,7 @@ import com.decentralchain.account.{Address, PublicKey}
 import com.decentralchain.block.{Block, BlockEndorsement, BlockSnapshot, FinalizationVoting}
 import com.decentralchain.common.state.ByteStr
 import com.decentralchain.consensus.PoSSelector
+import com.decentralchain.consensus.hotstuff.HotStuffEquivocationProof
 import com.decentralchain.crypto.bls.BlsPublicKey
 import com.decentralchain.lang.ValidationError
 import com.decentralchain.metrics.*
@@ -367,8 +368,7 @@ package object appender {
     */
   private def validateHotStuffEquivocationProofs(
       fv: FinalizationVoting,
-      blockGenerationPeriodIndex: Int,
-      commitedGenerators: IndexedSeq[(Address, BlsPublicKey)],
+      resolve: HotStuffEquivocationProof => Either[String, (index: GeneratorIndex, blsPublicKey: BlsPublicKey)],
       knownConflictGenerators: Set[GeneratorIndex],
       enforceDisjointFromValid: Boolean,
       allowLegacyDst: Boolean
@@ -376,29 +376,25 @@ package object appender {
     if (fv.hotstuffConflicts.isEmpty) Right(())
     else
       for {
-        voters = fv.hotstuffConflicts.map(_.voterIndex)
+        resolved <- fv.hotstuffConflicts.toList.traverse(proof => proof.consistent.flatMap(_ => resolve(proof)).map(proof -> _))
+        // Positions in the block's own committee: a previous-period proof and a current one can name the same generator.
+        voters = resolved.map(_._2.index.toInt)
         _ <- Either.raiseWhen(voters.toSet.size != voters.length)("Duplicate equivocation-proof voter indexes")
         conflictIdxs = fv.conflict.map(_.endorserIndex.toInt).toSet
         validIdxs    = fv.valid.map(_.toInt).toSet
-        _ <- fv.hotstuffConflicts.toList.traverse { proof =>
+        _ <- resolved.traverse { case (proof, offender) =>
+          val index = offender.index.toInt
           for {
-            _ <- proof.consistent
-            _ <- Either.raiseUnless(proof.committeeEpoch == blockGenerationPeriodIndex)(
-              s"Equivocation proof epoch ${proof.committeeEpoch} does not match block generation period $blockGenerationPeriodIndex"
+            _ <- Either.raiseWhen(knownConflictGenerators.contains(offender.index))(
+              s"Voter $index is already excluded as a conflict generator"
             )
-            _ <- Either.raiseUnless(proof.voterIndex >= 0 && proof.voterIndex < commitedGenerators.length)(
-              s"Equivocation proof voter index ${proof.voterIndex} outside committee (size ${commitedGenerators.length})"
+            _ <- Either.raiseWhen(conflictIdxs.contains(index))(
+              s"Voter $index already carries a conflicting endorsement in this voting"
             )
-            _ <- Either.raiseWhen(knownConflictGenerators.contains(GeneratorIndex(proof.voterIndex)))(
-              s"Voter ${proof.voterIndex} is already excluded as a conflict generator"
+            _ <- Either.raiseWhen(enforceDisjointFromValid && validIdxs.contains(index))(
+              s"Voter $index carries both a valid endorsement and an equivocation proof in this voting"
             )
-            _ <- Either.raiseWhen(conflictIdxs.contains(proof.voterIndex))(
-              s"Voter ${proof.voterIndex} already carries a conflicting endorsement in this voting"
-            )
-            _ <- Either.raiseWhen(enforceDisjointFromValid && validIdxs.contains(proof.voterIndex))(
-              s"Voter ${proof.voterIndex} carries both a valid endorsement and an equivocation proof in this voting"
-            )
-            _ <- proof.signaturesValid(i => commitedGenerators.lift(i).map(_._2), allowLegacyDst)
+            _ <- proof.signaturesValid(_ => Some(offender.blsPublicKey), allowLegacyDst)
           } yield ()
         }
       } yield ()
@@ -456,8 +452,7 @@ package object appender {
             )
           _ <- validateHotStuffEquivocationProofs(
             fv,
-            blockGenerationPeriod.index,
-            allCommittedGenerators,
+            HotStuffCrossPeriod.resolve(blockchain, blockGenerationPeriod, blockHeight, _),
             knownConflictGenerators,
             enforceDisjointFromValid = blockHeight.toInt >= blockchain.settings.functionalitySettings.finalityHardeningHeight,
             allowLegacyDst = legacyDstAllowed
@@ -466,7 +461,7 @@ package object appender {
           // in GeneratorIndex.apply, which throws on negative input. That's sound here because
           // PBHotStuffEquivocationProofs.vanilla already rejects any wire proof with voterIndex < 0 at decode
           // time, before it can ever reach this validation -- see PBHotStuffEquivocationProofs.vanilla.
-          conflictingEndorsers     = fv.allConflictGeneratorIndexes.toSet
+          conflictingEndorsers     = ConflictIndexMapping.conflictIndexes(blockchain, blockGenerationPeriod, fv).toSet
           nonConflictingGenerators = generatorSet.filterNot(x => conflictingEndorsers.contains(x.index))
           _ <- fv.aggregatedEndorsement match {
             case None => Either.raiseWhen(validEndorsers.nonEmpty)("No endorsements are included, but aggregated endorsement signature is non-empty")

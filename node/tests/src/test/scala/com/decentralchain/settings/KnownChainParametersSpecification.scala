@@ -53,6 +53,16 @@ class KnownChainParametersSpecification extends FlatSpec {
     e.getMessage should include("conflicts with the value 60000")
   }
 
+  "the cross-period evidence height" should "be unscheduled on every known chain, and refuse a configured height" in {
+    FunctionalitySettings().hotStuffCrossPeriodEvidenceHeight shouldBe Int.MaxValue
+    dccTestnet("").functionalitySettings.hotStuffCrossPeriodEvidenceHeight shouldBe Int.MaxValue
+    for (sig <- KnownChainParameters.byGenesisSignature.keys)
+      KnownChainParameters
+        .enforce(Some(sig), FunctionalitySettings(hotStuffCrossPeriodEvidenceHeight = 100000))
+        .left
+        .map(_.contains("hot-stuff-cross-period-evidence-height = 100000 conflicts")) shouldBe Left(true)
+  }
+
   "an unknown chain" should "keep exactly what is configured (defaults = hardened from genesis)" in {
     KnownChainParameters.enforce(None, FunctionalitySettings()) shouldBe Right(FunctionalitySettings())
     FunctionalitySettings().finalityHardeningHeight shouldBe 0

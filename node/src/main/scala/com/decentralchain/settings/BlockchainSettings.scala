@@ -90,7 +90,10 @@ case class FunctionalitySettings(
     // equivocators; a voter may not be both a valid endorser and a proven equivocator in one
     // voting; block validation stops accepting the legacy `_NUL_` BLS DST.
     // 0 = from genesis (new chains). Chains with history are pinned in KnownChainParameters.
-    finalityHardeningHeight: Int = 0
+    finalityHardeningHeight: Int = 0,
+    // First height at which a block at the start of a generation period may carry a HotStuff equivocation proof from
+    // the period before it (AUD-106, see state.HotStuffCrossPeriod). Int.MaxValue = never.
+    hotStuffCrossPeriodEvidenceHeight: Int = Int.MaxValue
 ) {
   val allowLeasedBalanceTransferUntilHeight: Int              = blockVersion3AfterHeight
   val allowTemporaryNegativeUntil: Long                       = lastTimeBasedForkParameter

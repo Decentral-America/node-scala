@@ -9,7 +9,13 @@ import com.decentralchain.common.state.ByteStr
   * change consensus parameters.
   */
 object KnownChainParameters {
-  final case class Pinned(name: String, hotStuffEquivocationPenaltyHeight: Int, finalityHardeningHeight: Int)
+  final case class Pinned(
+      name: String,
+      hotStuffEquivocationPenaltyHeight: Int,
+      finalityHardeningHeight: Int,
+      // No height is scheduled on any chain yet.
+      hotStuffCrossPeriodEvidenceHeight: Int = Int.MaxValue
+  )
 
   val DccTestnetRelaunchGenesis: ByteStr =
     ByteStr.decodeBase58("5be1Fs9oqWGnUt1vVpBDXaJNN583tqic72hFwY9mmMf56n5WevrmwqMzdLSRVdEu7DWGhuQkVL1zhYBn4iuz9DX4").get
@@ -53,7 +59,18 @@ object KnownChainParameters {
             p.finalityHardeningHeight,
             p.name
           )
-        } yield fs.copy(hotStuffEquivocationPenaltyHeight = penalty, finalityHardeningHeight = hardening)
+          crossPeriod <- pin(
+            "hot-stuff-cross-period-evidence-height",
+            fs.hotStuffCrossPeriodEvidenceHeight,
+            Defaults.hotStuffCrossPeriodEvidenceHeight,
+            p.hotStuffCrossPeriodEvidenceHeight,
+            p.name
+          )
+        } yield fs.copy(
+          hotStuffEquivocationPenaltyHeight = penalty,
+          finalityHardeningHeight = hardening,
+          hotStuffCrossPeriodEvidenceHeight = crossPeriod
+        )
     }
 
   private def pin(key: String, configured: Int, default: Int, pinned: Int, chain: String): Either[String, Int] =

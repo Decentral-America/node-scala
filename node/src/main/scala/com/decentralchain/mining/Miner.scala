@@ -578,7 +578,12 @@ class MinerImpl(
           voting,
           period.index,
           idx => blockchainUpdater.conflictGenerators(period).upTo(forgeHeight).contains(GeneratorIndex(idx)),
-          () => Miner.clampFinalizedHeight(blockchainUpdater.finalizedHeight.getOrElse(GenesisBlockHeight), blockchainUpdater.height)
+          () => Miner.clampFinalizedHeight(blockchainUpdater.finalizedHeight.getOrElse(GenesisBlockHeight), blockchainUpdater.height),
+          proof =>
+            Option
+              .when(proof.committeeEpoch < period.index)(proof)
+              .flatMap(HotStuffCrossPeriod.resolve(blockchainUpdater, period, forgeHeight, _).toOption)
+              .map(_.index.toInt)
         )
     }
   }
@@ -800,8 +805,9 @@ object Miner {
 
   /** T5 rev.2: fold pending verified equivocation proofs into the key block's FinalizationVoting.
     * PRODUCTION-side gate only (spec §5): validation/union on receipt are unconditional elsewhere.
-    * Filters: epoch must equal the forge height's generation-period index (validation would reject
-    * anything else -- rule 3), voter not already excluded on-chain (validation rule 5), dedup by voter.
+    * Filters: epoch must equal the forge height's generation-period index, or `previousPeriodIndex` must place the
+    * previous-period offender in the current committee (validation would reject anything else -- rule 3), voter not
+    * already excluded on-chain (validation rule 5), dedup by voter. All voter checks use current-committee positions.
     * `fallbackFinalizedHeight` is evaluated only when synthesizing an FV from nothing.
     */
   private[mining] def foldHotStuffConflicts(
@@ -810,7 +816,8 @@ object Miner {
       voting: Option[FinalizationVoting],
       forgeHeightPeriodIndex: Int,
       alreadyExcluded: Int => Boolean,
-      fallbackFinalizedHeight: () => Height
+      fallbackFinalizedHeight: () => Height,
+      previousPeriodIndex: HotStuffEquivocationProof => Option[Int] = _ => None
   ): Option[FinalizationVoting] = {
     // No voterIndex-vs-committee-size bounds filter here (appender/package.scala:376-378, rule 4):
     // unnecessary today because the coordinator that ultimately appends this block re-validates
@@ -821,8 +828,11 @@ object Miner {
       if (!slashingEnabled) Seq.empty
       else
         pending
-          .filter(p => p.committeeEpoch == forgeHeightPeriodIndex && !alreadyExcluded(p.voterIndex))
-          .distinctBy(_.voterIndex)
+          .flatMap { p =>
+            val index = if (p.committeeEpoch == forgeHeightPeriodIndex) Some(p.voterIndex) else previousPeriodIndex(p)
+            index.filterNot(alreadyExcluded).map(p -> _)
+          }
+          .distinctBy(_._2)
     if (usable.isEmpty) voting
     else
       voting match {
@@ -836,10 +846,12 @@ object Miner {
           // Validation also rejects a proof for a voter that is a VALID endorser in the same voting
           // (from finality-hardening-height). Dropping it here unconditionally is always valid.
           val validVoters = fv.valid.map(_.toInt).toSet
-          val stillUsable = usable.filterNot(p => conflictingVoters.contains(p.voterIndex) || validVoters.contains(p.voterIndex))
+          val stillUsable = usable
+            .filterNot { case (_, index) => conflictingVoters.contains(index) || validVoters.contains(index) }
+            .map(_._1)
           if (stillUsable.isEmpty) voting
-          else Some(fv.copy(hotstuffConflicts = (fv.hotstuffConflicts ++ stillUsable).distinctBy(_.voterIndex)))
-        case None => Some(FinalizationVoting(Seq.empty, fallbackFinalizedHeight(), None, Seq.empty, usable))
+          else Some(fv.copy(hotstuffConflicts = (fv.hotstuffConflicts ++ stillUsable).distinct))
+        case None => Some(FinalizationVoting(Seq.empty, fallbackFinalizedHeight(), None, Seq.empty, usable.map(_._1)))
       }
   }
 

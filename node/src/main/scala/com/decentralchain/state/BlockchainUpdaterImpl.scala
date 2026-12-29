@@ -475,7 +475,17 @@ class BlockchainUpdaterImpl(
                         at = newHeight,
                         latestFinalized = currentFinalizedHeight,
                         maxRollbackLength = maxSyncRollbackLength
-                      )
+                      ),
+                      proofMapping = this
+                        .generationPeriodOf(newHeight)
+                        .filter(
+                          HotStuffCrossPeriod.acceptsPreviousPeriod(
+                            blockchain.settings.functionalitySettings.hotStuffCrossPeriodEvidenceHeight,
+                            _,
+                            newHeight
+                          )
+                        )
+                        .fold(ConflictIndexMapping.Identity)(ConflictIndexMapping(blockchain, _))
                     )
                   )
                 )

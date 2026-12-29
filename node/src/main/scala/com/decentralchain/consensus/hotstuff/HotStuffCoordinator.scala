@@ -81,12 +81,15 @@ sealed trait HotStuffCoordinator {
     */
   def detectedEquivocations: Seq[HotStuffEquivocationProof] = Seq.empty
 
-  /** Retention rule [M2]: drop any retained proof whose voter is already excluded on-chain
-    * (`alreadyExcluded(voterIndex)`), or whose `committeeEpoch` has fallen behind the currently-active
-    * period (`committeeEpoch < currentPeriodIndex`) -- a stale-epoch proof no longer names a committee
-    * slot that matters. No-op on `Disabled`.
+  /** Retention rule [M2]: drop a proof of the current period once its voter is already excluded on-chain
+    * (`alreadyExcluded(voterIndex)`), and a proof of an earlier period (`committeeEpoch < currentPeriodIndex`) unless
+    * `stillIncludable` says the next block may still carry it (see state.HotStuffCrossPeriod). No-op on `Disabled`.
     */
-  def pruneEquivocations(alreadyExcluded: Int => Boolean, currentPeriodIndex: Int): Unit = ()
+  def pruneEquivocations(
+      alreadyExcluded: Int => Boolean,
+      currentPeriodIndex: Int,
+      stillIncludable: HotStuffEquivocationProof => Boolean = _ => false
+  ): Unit = ()
 
   /** Task 4 (wedged-committee watchdog) additive recovery hook: clear this replica's in-memory HotStuff
     * safety lock (`SafetyState.lockedQC`/`prepareQC`) so the NEXT event/tick starts from a blank lock,
@@ -363,8 +366,15 @@ object HotStuffCoordinator {
     @volatile private var _detectedEquivocations: Vector[HotStuffEquivocationProof] = Vector.empty
     override def detectedEquivocations: Seq[HotStuffEquivocationProof]              = _detectedEquivocations
 
-    override def pruneEquivocations(alreadyExcluded: Int => Boolean, currentPeriodIndex: Int): Unit =
-      _detectedEquivocations = _detectedEquivocations.filterNot(p => alreadyExcluded(p.voterIndex) || p.committeeEpoch < currentPeriodIndex)
+    override def pruneEquivocations(
+        alreadyExcluded: Int => Boolean,
+        currentPeriodIndex: Int,
+        stillIncludable: HotStuffEquivocationProof => Boolean
+    ): Unit =
+      _detectedEquivocations = _detectedEquivocations.filter { p =>
+        // An older proof's voter index belongs to an older committee, so `alreadyExcluded` does not apply to it.
+        if (p.committeeEpoch < currentPeriodIndex) stillIncludable(p) else !alreadyExcluded(p.voterIndex)
+      }
 
     // The committed-generator committee rotates per generation period; refresh it from the chain at
     // the start of each event so reducers always see the current period's set.

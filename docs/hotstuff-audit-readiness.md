@@ -54,6 +54,13 @@
 > `authoritative = true` live and finality is advancing" (above) as "T2 enforces finality on testnet" —
 > it reports a number and suppresses one downstream mechanism; it does not stop a reorg.
 
+## Finality decision (owner, 2026-12-26)
+
+* Finality is enforced from feature 25 (Deterministic Finality).
+* HotStuff stays disabled on mainnet. A node on the mainnet chain id `?` refuses to load with
+  `dcc.hotstuff.enabled = true` (`DCCSettings`, proven by `HotStuffMainnetRefusalSpecification`).
+* Still open (ECO-2765): no rollback path refuses to go below the feature-25 finalized height yet.
+
 ## 1. What it is, and the one property that bounds the whole audit
 Basic 3-phase HotStuff (prepare → pre-commit → commit) over the **committed-generator committee**
 (generators who submitted a `CommitToGenerationTransaction` with a PoP-verified BLS key). Quorum =
@@ -184,6 +191,14 @@ laptop (see
    proven end-to-end, including the wire hop (serialize/deserialize through real protobuf bytes) by
    `HotStuffEquivocationEvidenceE2ESpecification`. **Live testnet exercise pending** before this is claimed
    production-proven; `slashing-enabled` stays off on both testnet and mainnet until then.
+   **Across a period boundary (AUD-106).** A double vote cast near the end of a generation period could not be
+   carried by any block once the next period began. From `hot-stuff-cross-period-evidence-height`, the first
+   `min(100, max(1, generation-period-length / 2))` blocks of a period also accept proofs of the period just
+   before (`state.HotStuffCrossPeriod`). Signatures are verified against the previous committee, and the offender
+   is found by address in the current committee, whose deposit is forfeited. An offender that did not commit to
+   the current period, or was already excluded in the previous one, cannot be named. **No height is scheduled:**
+   the default is never, and the DCC testnet, stagenet and mainnet genesis pin that. Scheduling it is a
+   consensus change: every node must run a binary with the new pin before the chosen height.
 4. **hotStuffFinalizedHeight is observational-only at the shipped default** (`authoritative = false`) —
    no path raises the "authoritative" finalized height in that posture. Where `authoritative = true` is
    explicitly opted into (testnet only, see the banner above), a genuine `commitQC` DOES raise it — but

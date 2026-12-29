@@ -39,6 +39,7 @@ import com.decentralchain.state.{
   EndorsementStorage,
   GeneratorIndex,
   Height,
+  HotStuffCrossPeriod,
   TxMeta
 }
 import com.decentralchain.transaction.TxValidationError.GenericError
@@ -575,7 +576,16 @@ class Application(val actorSystem: ActorSystem, val settings: DCCSettings, confi
                 idx =>
                   blockchainUpdater.currentGenerationPeriod
                     .exists(p => blockchainUpdater.conflictGenerators(p).upTo(Height(blockchainUpdater.height)).contains(GeneratorIndex(idx))),
-                blockchainUpdater.currentGenerationPeriod.fold(0)(_.index)
+                blockchainUpdater.currentGenerationPeriod.fold(0)(_.index),
+                // A previous-period proof stays while the next block may still carry it.
+                proof => {
+                  val next = Height(blockchainUpdater.height + 1)
+                  blockchainUpdater.generationPeriodOf(next).exists { period =>
+                    HotStuffCrossPeriod
+                      .resolve(blockchainUpdater, period, next, proof)
+                      .exists(o => !blockchainUpdater.conflictGenerators(period).upTo(next).contains(o.index))
+                  }
+                }
               )
               // Run `settledDepth` blocks behind the tip so every node has SETTLED s (final key-block id,
               // not a liquid tip that still differs across nodes) before it is proposed — else the
