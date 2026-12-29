@@ -281,7 +281,7 @@ case class DebugApiRoute(
 
 object DebugApiRoute {
   // Config names whose values must never leave the node. A match drops the whole value, including a subtree.
-  private val SecretConfigName = "(?i).*(wallet|seed|password|secret|token|private-?keys?|api-?key|bls-?key).*".r
+  private val SecretConfigName = "(?i).*(wallet|seed|password|passphrase|mnemonic|credential|secret|token|private-?keys?|api-?key|bls-?key).*".r
 
   /** Removes secrets from a rendered config. `command` is `sun.java.command`, which repeats any `-D` option. */
   def redactSecrets(config: JsValue, path: List[String] = Nil): JsValue = config match {
