@@ -4,7 +4,7 @@ import com.decentralchain.common.state.ByteStr
 import com.decentralchain.lang.ValidationError
 import com.decentralchain.state.diffs.TransactionDiffer.TransactionValidationError
 import com.decentralchain.transaction.Transaction
-import com.decentralchain.transaction.TxValidationError.AlreadyInTheState
+import com.decentralchain.transaction.TxValidationError.{AccountBalanceError, AliasDoesNotExist, GenericError, Mistiming}
 import com.decentralchain.transaction.smart.script.trace.TracedResult
 import com.decentralchain.utils.ScorexLogging
 import io.netty.channel.Channel
@@ -38,7 +38,7 @@ final class PendingTransactionRetry(
 
   def size: Int = entries.size()
 
-  /** Holds `tx` for a retry unless the error can never resolve by the tip moving. */
+  /** Holds `tx` for a retry only if the tip moving can resolve the error. */
   def hold(tx: Transaction, source: Option[Channel], error: ValidationError): Unit =
     if (PendingTransactionRetry.retryable(error) && entries.size() < capacity)
       entries.putIfAbsent(tx.id(), Entry(tx, source, now() + ttl.toMillis))
@@ -69,9 +69,18 @@ final class PendingTransactionRetry(
 }
 
 object PendingTransactionRetry {
+  // Signature failures that are reported as GenericError (see Proven and Verifier).
+  private val SignatureFailures = Seq("Proof doesn't validate as signature", "Ethereum signature invalid")
+
+  /** True only for errors a new tip can fix. Anything not listed here (bad signature, script rejection, malformed or
+    * already applied transaction, ...) is dropped.
+    */
   def retryable(error: ValidationError): Boolean = error match {
     case TransactionValidationError(cause, _) => retryable(cause)
-    case _: AlreadyInTheState                 => false
-    case _                                    => true
+    case _: AccountBalanceError               => true // funds that have not arrived yet
+    case _: AliasDoesNotExist                 => true // alias still being created
+    case _: Mistiming                         => true // timestamp ahead of the previous block
+    case GenericError(message) => !SignatureFailures.exists(String.valueOf(message).startsWith) // missing asset, lease, sponsorship
+    case _                     => false
   }
 }

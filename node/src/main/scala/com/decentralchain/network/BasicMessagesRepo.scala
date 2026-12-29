@@ -358,6 +358,8 @@ object BlockSnapshotResponseSpec extends MessageSpec[BlockSnapshotResponse] {
 
   override def serializeData(data: BlockSnapshotResponse): Array[Byte] = data.toProtobuf.toByteArray
 
+  // Not tightened below the frame limit: block limits alone allow a larger snapshot. 1 MiB of small invokes, each writing up to
+  // MaxTotalWriteSetSizeInBytes (15 KiB), exceeds it. Full nodes drop this code undecoded, see DiscardingHandler.
   override val maxLength: Int = NetworkServer.MaxFrameLength
 }
 
@@ -369,7 +371,12 @@ object MicroBlockSnapshotResponseSpec extends MessageSpec[MicroBlockSnapshotResp
 
   override def serializeData(data: MicroBlockSnapshotResponse): Array[Byte] = data.toProtobuf.toByteArray
 
-  override val maxLength: Int = NetworkServer.MaxFrameLength
+  /** Generous bound on what a small transaction can add to a snapshot (write set, script actions, issued assets). */
+  private val MaxSnapshotBytesPerSmallTx = 128 * 1024
+
+  // Block id, plus state that grows with transaction size (data, scripts, transfers), plus what each transaction can amplify.
+  override val maxLength: Int =
+    SignatureLength + 2 * MiningConstraints.MaxTxsSizeInBytes + MaxTransactionsPerMicroblock * MaxSnapshotBytesPerSmallTx
 }
 
 object EndorseBlockSpec extends MessageSpec[EndorseBlock] {
@@ -403,8 +410,11 @@ object QuorumCertificateSpec extends MessageSpec[QuorumCertificate] {
 
   override def serializeData(data: QuorumCertificate): Array[Byte] = data.toProtobuf.toByteArray
 
-  // signer_indexes may be up to the committed-committee size; bounded by the network frame limit.
-  override val maxLength: Int = NetworkServer.MaxFrameLength
+  /** The node has no committee size limit, so the wire cap assumes a fixed one. A larger committee needs a new value. */
+  val MaxSigners = 1024
+
+  // view, phase, block id, height, BLS signature and epoch fit in 256 bytes; each signer index is at most a 5-byte varint.
+  override val maxLength: Int = 256 + 5 * MaxSigners
 }
 
 object HotStuffProposalSpec extends MessageSpec[HotStuffProposal] {
@@ -415,8 +425,8 @@ object HotStuffProposalSpec extends MessageSpec[HotStuffProposal] {
 
   override def serializeData(data: HotStuffProposal): Array[Byte] = data.toProtobuf.toByteArray
 
-  // carries a full QuorumCertificate (justify); bounded by the network frame limit.
-  override val maxLength: Int = NetworkServer.MaxFrameLength
+  // view and block id, plus a full QuorumCertificate (justify).
+  override val maxLength: Int = 64 + QuorumCertificateSpec.maxLength
 }
 
 // Virtual, only for logs

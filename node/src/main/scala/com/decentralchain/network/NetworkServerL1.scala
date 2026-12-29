@@ -26,7 +26,7 @@ object NetworkServerL1 {
     } else PeerSynchronizer.Disabled
     val trafficWatcher    = new TrafficWatcher
     val discardingHandler = new DiscardingHandler(lastBlockInfos.map(_.ready), settings.enableLightMode)
-    val messageCodec      = new MessageCodec(peerDatabase)
+    val messageCodec      = new MessageCodec(peerDatabase, settings.hotStuffSettings.enabled)
     val trafficLogger     = new BasicMessagesRepo.MessageLogger(settings.networkSettings.trafficLogger)
 
     NetworkServer(

@@ -32,6 +32,17 @@ object NetworkServer extends ScorexLogging {
   private val AverageHandshakePeriod = 1.second
   private val LengthFieldSize        = 4
 
+  /** Addresses that must not be dialed because a peer is already connected there. An inbound peer's remote port is ephemeral,
+    * so its declared listening address is excluded too, but only on the IP it is connected from: the declared address is
+    * unverified, and any other IP would let a peer stop this node from dialing somebody else.
+    */
+  private[network] def connectedAddresses(peers: Iterable[PeerInfo]): Set[InetSocketAddress] =
+    peers.flatMap { peer =>
+      peer.remoteAddress.cast[InetSocketAddress].toList.flatMap { remote =>
+        remote :: peer.declaredAddress.filter(_.getAddress == remote.getAddress).toList
+      }
+    }.toSet
+
   def apply(
       applicationName: String,
       networkSettings: NetworkSettings,
@@ -249,9 +260,8 @@ object NetworkServer extends ScorexLogging {
         val hasConnections = !peerConnectionsMap.isEmpty
         var candidateFound = false
         if (outgoingChannels.size() < networkSettings.maxOutboundConnections) {
-          val all = peerInfo.values().iterator().asScala.flatMap(_.remoteAddress.cast[InetSocketAddress])
           peerDatabase
-            .nextCandidate(excluded = excludedAddresses ++ all)
+            .nextCandidate(excluded = excludedAddresses ++ connectedAddresses(peerInfo.values().asScala))
             .foreach { candidate =>
               candidateFound = true
               doConnect(candidate)
