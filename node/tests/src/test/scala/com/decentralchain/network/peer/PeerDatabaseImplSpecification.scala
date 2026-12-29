@@ -126,6 +126,21 @@ class PeerDatabaseImplSpecification extends FreeSpec {
       database.nextCandidate(Set(address1, address2)) shouldBe None
     }
 
+    "nextCandidate skips known peers that cannot be resolved or parsed" in {
+      // .invalid is reserved (RFC 6761) and never resolves.
+      val config = ConfigFactory
+        .parseString(s"""dcc.network {
+                        |  file = null
+                        |  known-peers = ["unresolvable.invalid:1", "bad host:1", "$host2", "$host1:1"]
+                        |}""".stripMargin)
+        .withFallback(ConfigFactory.load())
+        .resolve()
+
+      withDatabase(ConfigSource.fromConfig(config).at("dcc.network").loadOrThrow[NetworkSettings]) { database =>
+        database.nextCandidate(Set()) should contain(address1)
+      }
+    }
+
     "should not add nodes to the blacklist if blacklisting is disabled" in {
       val config = ConfigFactory
         .parseString(s"""dcc.network {
