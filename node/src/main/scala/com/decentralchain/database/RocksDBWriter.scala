@@ -4,7 +4,7 @@ import cats.implicits.catsSyntaxNestedBitraverse
 import com.google.common.cache.CacheBuilder
 import com.google.common.collect.MultimapBuilder
 import com.google.common.hash.{BloomFilter, Funnels}
-import com.google.common.primitives.Ints
+import com.google.common.primitives.{Ints, Longs}
 import com.google.common.util.concurrent.MoreExecutors
 import com.typesafe.scalalogging.Logger
 import com.decentralchain.account.{Address, Alias, PublicKey}
@@ -1030,8 +1030,10 @@ class RocksDBWriter(
         val aliasesToInvalidate      = Seq.newBuilder[Alias]
         val blockHeightsToInvalidate = Seq.newBuilder[ByteStr]
 
-        val currentPeriod  = this.generationPeriodOf(currentHeight)
-        val discardedBlock = readWrite { rw =>
+        val currentPeriod = this.generationPeriodOf(currentHeight)
+        // Assets an address first held at this height: the NFTs among them are the last entries of its NFT list
+        val firstHeldAssets = MultimapBuilder.hashKeys().hashSetValues().build[AddressId, IssuedAsset]()
+        val discardedBlock  = readWrite { rw =>
           val blockchainHeight = currentHeight.prev
           rw.put(Keys.height, blockchainHeight)
 
@@ -1055,6 +1057,9 @@ class RocksDBWriter(
             val assetId = IssuedAsset(ByteStr(e.getKey.takeRight(AssetIdLength)))
             for ((addressId, address) <- changedAddresses) {
               balancesToInvalidate += address -> assetId
+              val balance = rw.get(Keys.assetBalance(addressId, assetId))
+              if (balance.height == currentHeight && balance.prevHeight == Height(0) && balance.balance > 0)
+                firstHeldAssets.put(addressId, assetId)
               rollbackBalanceHistory(rw, Keys.assetBalance(addressId, assetId), Keys.assetBalanceAt(addressId, assetId, _), currentHeight)
             }
           }
@@ -1102,6 +1107,8 @@ class RocksDBWriter(
             }
           }
 
+          firstHeldAssets.asMap().forEach((addressId, assets) => rollbackNftList(rw, addressId, assets.asScala.toSet))
+
           writableDB
             .withResource(loadLeaseIds(_, currentHeight, currentHeight, includeCancelled = true))
             .foreach(rollbackLeaseStatus(rw, _, currentHeight))
@@ -1115,6 +1122,12 @@ class RocksDBWriter(
               case _: GenesisTransaction                                                       => // genesis transaction can not be rolled back
               case _: PaymentTransaction | _: TransferTransaction | _: MassTransferTransaction =>
               // balances already restored
+
+              case tx: IssueTransaction if tx.script.isDefined =>
+                val asset = IssuedAsset(tx.id())
+                assetScriptsToDiscard += asset
+                rw.delete(Keys.assetScript(asset)(currentHeight))
+                rw.filterHistory(Keys.assetScriptHistory(asset), currentHeight)
 
               case _: IssueTransaction | _: UpdateAssetInfoTransaction | _: ReissueTransaction | _: BurnTransaction | _: SponsorFeeTransaction =>
               // asset info already restored
@@ -1241,6 +1254,31 @@ class RocksDBWriter(
 
     log.debug(s"Rollback to block $targetBlockId at $targetHeight completed")
     discardedBlocks.reverse
+  }
+
+  private def rollbackNftList(rw: RW, addressId: AddressId, firstHeld: Set[IssuedAsset]): Unit = {
+    val kCount = Keys.nftCount(addressId, rdb.apiHandle)
+    val count  = rw.get(kCount)
+
+    @tailrec
+    def deleteLast(remaining: Int): Int = {
+      var last = Option.empty[IssuedAsset]
+      if (remaining > 0)
+        rw.iterateOver(
+          KeyTag.NftPossession.prefixBytes ++ addressId.toByteArray ++ Longs.toByteArray(remaining - 1),
+          Some(rdb.apiHandle.handle)
+        )(e => last = Some(IssuedAsset(ByteStr(e.getKey.takeRight(AssetIdLength)))))
+
+      last.filter(firstHeld.contains) match {
+        case Some(asset) =>
+          rw.delete(Keys.nftAt(addressId, remaining - 1, asset, rdb.apiHandle))
+          deleteLast(remaining - 1)
+        case None => remaining
+      }
+    }
+
+    val newCount = deleteLast(count)
+    if (newCount != count) rw.put(kCount, newCount)
   }
 
   private def rollbackDataEntry(rw: RW, key: String, address: Address, addressId: AddressId, currentHeight: Height): Unit = {

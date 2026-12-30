@@ -6,6 +6,7 @@ import com.decentralchain.api.common.LeaseInfo.Status.Active
 import com.decentralchain.block.Block.ProtoBlockVersion
 import com.decentralchain.common.state.ByteStr
 import com.decentralchain.common.utils.EitherExt2.*
+import com.decentralchain.database.{DBExt, KeyTag, Keys}
 import com.decentralchain.db.WithDomain
 import com.decentralchain.db.WithState.AddrWithBalance
 import com.decentralchain.features.*
@@ -22,6 +23,8 @@ import com.decentralchain.lang.v1.compiler.{Terms, TestCompiler}
 import com.decentralchain.lang.v1.traits.domain.Lease
 import com.decentralchain.settings.{TestFunctionalitySettings, DCCSettings}
 import com.decentralchain.test.*
+import com.decentralchain.test.DomainPresets
+import com.decentralchain.test.DomainPresets.DCCSettingsOps
 import com.decentralchain.state.{Height, TransactionId}
 import com.decentralchain.transaction.Asset.{IssuedAsset, Dcc}
 import com.decentralchain.transaction.TxHelpers.*
@@ -62,6 +65,67 @@ class RollbackSpec extends FreeSpec with WithDomain {
   }
 
   "NODE-1143, NODE-1144. Rollback resets" - {
+    "the NFT list, as after a fresh sync" in {
+      val issuer            = TxHelpers.signer(1)
+      val receiver          = TxHelpers.signer(2)
+      def nft(name: String) = TxHelpers.issue(issuer, amount = 1, decimals = 0, name = name, reissuable = false)
+      val kept              = nft("kept")
+      val discarded         = Seq(nft("first"), nft("second"))
+
+      def state(d: Domain) = Seq(issuer, receiver).map { account =>
+        val address = account.toAddress
+        d.rdb.db.readOnly { db =>
+          db.get(Keys.addressId(address)).fold((0, Seq.empty[ByteStr])) { addressId =>
+            val entries = Seq.newBuilder[ByteStr]
+            db.iterateOver(KeyTag.NftPossession.prefixBytes ++ addressId.toByteArray, Some(d.rdb.apiHandle.handle)) { e =>
+              entries += ByteStr(e.getKey.drop(KeyTag.NftPossession.prefixBytes.length))
+            }
+            (db.get(Keys.nftCount(addressId, d.rdb.apiHandle)), entries.result())
+          }
+        } -> d.nftList(address).map(_._1)
+      }
+
+      val settings = DomainPresets.RideV6.addFeatures(BlockchainFeatures.ReduceNFTFee)
+      withDomain(settings, Seq(AddrWithBalance(issuer.toAddress), AddrWithBalance(receiver.toAddress))) { d =>
+        d.appendBlock(kept)
+        d.appendBlock()
+        val height     = d.blockchain.height
+        val beforeFork = state(d)
+
+        d.appendBlock((discarded :+ TxHelpers.transfer(issuer, receiver.toAddress, 1, kept.asset))*)
+        d.appendBlock()
+        d.nftList(issuer.toAddress).map(_._1.id) shouldBe discarded.map(_.id())
+        d.nftList(receiver.toAddress).map(_._1.id) shouldBe Seq(kept.id())
+
+        d.rollbackTo(height)
+        state(d) shouldBe beforeFork
+
+        // The freed list positions are reused
+        d.appendBlock(discarded(1))
+        d.appendBlock()
+        d.nftList(issuer.toAddress).map(_._1.id) shouldBe Seq(kept.id(), discarded(1).id())
+        state(d).head._1._1 shouldBe 2
+      }
+    }
+
+    "the script of an asset issued with one" in {
+      val issuer = TxHelpers.signer(1)
+      val issue  = TxHelpers.issue(issuer, script = Some(ExprScript(TRUE).explicitGet()))
+
+      withDomain(DomainPresets.RideV6, Seq(AddrWithBalance(issuer.toAddress))) { d =>
+        d.appendBlock()
+        val height = d.blockchain.height
+        d.appendBlock(issue)
+        d.appendBlock()
+        d.blockchain.assetScript(issue.asset) should not be empty
+
+        d.rollbackTo(height)
+
+        d.blockchain.assetScript(issue.asset) shouldBe empty
+        d.rdb.db.readOnly(_.get(Keys.assetScriptHistory(issue.asset))) shouldBe empty
+      }
+    }
+
     "Rollback save dropped blocks order" in {
       val sender         = TxHelpers.signer(1)
       val initialBalance = 100.dcc

@@ -20,6 +20,7 @@ import com.decentralchain.state.{Blockchain, SnapshotBlockchain, StateSnapshot, 
 import com.decentralchain.test.*
 import com.decentralchain.test.DomainPresets.{RideV4, TransactionStateSnapshot, DCCSettingsOps}
 import com.decentralchain.test.node.*
+import com.decentralchain.transaction.Asset.Dcc
 import com.decentralchain.transaction.TxValidationError.InvalidStateHash
 import com.decentralchain.transaction.{TxHelpers, TxVersion}
 
@@ -643,6 +644,33 @@ class BlockDifferTest extends FreeSpec with WithDomain {
       doubleFeaturesPeriodsAfterHeight = Int.MaxValue
     )
     assertNgDiffState(blocks.init, blocks.last, fs)(assertion)
+  }
+
+  "rewards of a miner that is also the DAO or buyback address" - {
+    val miner = defaultSigner.toAddress
+    val other = TxHelpers.address(1001)
+
+    Seq("DAO" -> (miner, other), "buyback" -> (other, miner), "DAO and buyback" -> (miner, miner)).foreach { case (role, (dao, buyback)) =>
+      s"are added, with the same state hash on the miner and appender paths: $role" in {
+        val settings = TransactionStateSnapshot.configure(_.copy(daoAddress = Some(dao.toString), xtnBuybackAddress = Some(buyback.toString)))
+        withDomain(settings, Seq(AddrWithBalance(miner))) { d =>
+          d.appendBlock()
+          val tip      = d.appendKeyBlock().id()
+          val before   = d.balance(miner)
+          val snapshot = BlockDiffer.createInitialBlockSnapshot(d.blockchainUpdater, tip, miner).explicitGet()
+          val hash     =
+            TxStateSnapshotHashBuilder.createHashFromSnapshot(snapshot, None).createHash(d.blockchainUpdater.lastStateHash(Some(tip)))
+          val block = d.createBlock(Block.ProtoBlockVersion, Nil, ref = Some(tip), stateHash = Some(Some(hash)))
+
+          d.appendBlockE(block) should beRight
+
+          val reward   = d.blockchain.settings.rewardsSettings.initial
+          val expected = reward - reward / 3 * Seq(dao, buyback).count(_ != miner)
+          d.balance(miner) - before shouldBe expected
+          snapshot.balances((miner, Dcc)) shouldBe d.balance(miner)
+        }
+      }
+    }
   }
 
   private def getTwoMinersBlockChain(from: KeyPair, to: KeyPair, numPayments: Int): Seq[BlockWithSigner] = {

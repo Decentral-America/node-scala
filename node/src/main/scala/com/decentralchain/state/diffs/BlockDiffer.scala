@@ -522,9 +522,14 @@ object BlockDiffer {
     for {
       feeFromPreviousBlock <- carryFeeFromPreviousBlock(blockchain, referencedBlock).leftMap(GenericError(_))
       minerReward          <- Portfolio.dcc(rewardShares.miner).combine(feeFromPreviousBlock).leftMap(GenericError(_))
-      resultPf = Map(miner -> minerReward) ++
-        daoAddress.map(_ -> Portfolio.dcc(rewardShares.daoAddress)) ++
-        xtnBuybackAddress.map(_ -> Portfolio.dcc(rewardShares.xtnBuybackAddress))
+      // Added per address, as `fromBlockTraced` does: the miner, DAO and buyback addresses may coincide
+      daoAndBuybackPf <- Portfolio
+        .combine(
+          daoAddress.map(_ -> Portfolio.dcc(rewardShares.daoAddress)).toMap,
+          xtnBuybackAddress.map(_ -> Portfolio.dcc(rewardShares.xtnBuybackAddress)).toMap
+        )
+        .leftMap(GenericError(_))
+      resultPf      <- Portfolio.combine(Map(miner -> minerReward), daoAndBuybackPf).leftMap(GenericError(_))
       penaltiesPf   <- calculatePenalties(blockchain, reference).leftMap(GenericError(_))
       withPenalties <- rewardsWithPenalties(blockchain, StateSnapshot.empty, resultPf.filterNot(_._2.isEmpty), penaltiesPf).leftMap(GenericError(_))
     } yield withPenalties

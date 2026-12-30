@@ -328,14 +328,14 @@ package object appender {
 
   private def validateConflictingEndorsement(
       blockchain: Blockchain,
-      finalizationVoting: FinalizationVoting,
       commitedGenerators: IndexedSeq[(Address, BlsPublicKey)],
       conflictingGenerators: Set[GeneratorIndex],
       validEndorsements: Set[Address],
       minerAddress: Address,
       generatorsWithEnoughBalance: Set[GeneratorIndex],
       validFinalizedHeight: Height,
-      allowLegacyDst: Boolean
+      allowLegacyDst: Boolean,
+      liquidConflicts: Set[GeneratorIndex]
   )(
       conflictingEndorsement: BlockEndorsement
   ): Either[String, Unit] = for {
@@ -348,7 +348,7 @@ package object appender {
     }
     _ <- Either.raiseUnless(
       generatorsWithEnoughBalance.contains(conflictingEndorsement.endorserIndex) ||
-        finalizationVoting.conflict.exists(_.endorserIndex == conflictingEndorsement.endorserIndex) // Allow in NG
+        liquidConflicts.contains(conflictingEndorsement.endorserIndex) // Already accepted, and so left out of the generator set
     ) {
       s"Conflicting endorsement sender $address has insufficient balance"
     }
@@ -405,7 +405,15 @@ package object appender {
         }
       } yield ()
 
-  def validateFinalizationVoting(block: Block, blockchain: Blockchain, generatorSet: GeneratorSet): Either[ValidationError, GeneratorSet] =
+  /** @param liquidConflicts
+    *   conflicting endorsers the liquid block carried before the microblock being validated; empty for a whole block
+    */
+  def validateFinalizationVoting(
+      block: Block,
+      blockchain: Blockchain,
+      generatorSet: GeneratorSet,
+      liquidConflicts: Set[GeneratorIndex] = Set.empty
+  ): Either[ValidationError, GeneratorSet] =
     block.header.finalizationVoting
       .fold(Right(generatorSet)) { fv =>
         for {
@@ -446,14 +454,14 @@ package object appender {
             .traverse(
               validateConflictingEndorsement(
                 blockchain,
-                fv,
                 allCommittedGenerators,
                 knownConflictGenerators,
                 validEndorserAddresses,
                 block.header.generator.toAddress,
                 generatorsWithEnoughBalance,
                 fv.finalizedHeight,
-                legacyDstAllowed
+                legacyDstAllowed,
+                liquidConflicts
               )
             )
           _ <- validateHotStuffEquivocationProofs(

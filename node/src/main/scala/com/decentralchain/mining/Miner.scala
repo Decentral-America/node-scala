@@ -353,7 +353,9 @@ class MinerImpl(
             // wedge, seen intermittently in node-it OneNodeFinalizationTestSuite since 2026-07-30.
             // Carry the votes only when both committees are identical (same members, same order).
             finalizationVoting = withHotStuffConflicts(
-              if (selfVotingCommitteeMatches(blockchain, Height(height), newBlockHeight)) selfVoting() else None
+              if (selfVotingCommitteeMatches(blockchain, Height(height), newBlockHeight))
+                Miner.withoutUnderfundedConflicts(selfVoting(), hasGeneratingBalance(blockchain, reference, newBlockHeight, blockTime))
+              else None
             ),
             committedGeneratorsHash = committedGeneratorsHash
           )
@@ -508,6 +510,18 @@ class MinerImpl(
       ()
     }
   }
+
+  // The round that collected the self-voting saw the balances of the tip's parent, this block is validated against the tip
+  private def hasGeneratingBalance(blockchain: Blockchain, reference: BlockId, newBlockHeight: Height, blockTime: Long)(
+      index: GeneratorIndex
+  ): Boolean =
+    blockchain
+      .generationPeriodOf(newBlockHeight)
+      .flatMap(blockchain.committedGenerators(_).lift(index.toInt))
+      .exists { case (address, _) =>
+        GeneratingBalanceProvider
+          .isGeneratingBalanceValid(blockchain, newBlockHeight.prev, blockTime, blockchain.generatingBalance(address, Some(reference)))
+      }
 
   // The self-target round's endorsedId is a brand new candidate every key block (unlike the
   // parent-target round, which stays live across an entire liquid period's worth of microblock
@@ -802,6 +816,15 @@ object Miner {
       (),
       s"Account($address) is scripted and not allowed to forge blocks"
     )
+
+  /** Block validation refuses a conflicting endorsement from a generator without the generating balance, so a block
+    * must not carry one. Returns None when nothing is left to vote on.
+    */
+  private[mining] def withoutUnderfundedConflicts(
+      voting: Option[FinalizationVoting],
+      hasGeneratingBalance: GeneratorIndex => Boolean
+  ): Option[FinalizationVoting] =
+    voting.map(v => v.copy(conflict = v.conflict.filter(c => hasGeneratingBalance(c.endorserIndex)))).filter(_.nonEmpty)
 
   /** T5 rev.2: fold pending verified equivocation proofs into the key block's FinalizationVoting.
     * PRODUCTION-side gate only (spec §5): validation/union on receipt are unconditional elsewhere.
