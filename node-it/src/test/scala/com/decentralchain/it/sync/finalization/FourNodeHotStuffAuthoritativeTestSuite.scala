@@ -7,7 +7,6 @@ import com.decentralchain.it.api.SyncHttpApi.*
 import com.decentralchain.it.{Node, NodeConfigs}
 import com.decentralchain.state.{GenerationPeriod, Height}
 import com.decentralchain.test.NumericExt
-import org.scalatest.OptionValues.*
 import play.api.libs.json.Json
 
 import scala.concurrent.duration.DurationInt
