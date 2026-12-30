@@ -405,12 +405,12 @@ abstract class Caches extends Blockchain, Storage, StrictLogging {
       }
     }
 
-    val conflictGenerators = for {
-      v   <- block.header.finalizationVoting.toSeq
-      idx <- v.allConflictGeneratorIndexes
-    } yield idx
+    val currentPeriod      = this.generationPeriodOf(current.height)
+    val conflictGenerators = block.header.finalizationVoting.toSeq.flatMap { v =>
+      currentPeriod.fold(v.allConflictGeneratorIndexes)(ConflictIndexMapping.conflictIndexes(this, _, v))
+    }
 
-    this.generationPeriodOf(current.height) match {
+    currentPeriod match {
       case None =>
         require(
           nextCommittedGenerators.isEmpty && conflictGenerators.isEmpty,

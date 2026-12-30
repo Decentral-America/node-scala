@@ -10,9 +10,12 @@ import java.util
 import scala.util.{Failure, Success}
 
 @Sharable
-class MessageCodec(peerDatabase: PeerDatabase) extends MessageToMessageCodec[RawBytes, Message] with ScorexLogging {
+class MessageCodec(peerDatabase: PeerDatabase, hotStuffEnabled: Boolean = true) extends MessageToMessageCodec[RawBytes, Message] with ScorexLogging {
 
   import BasicMessagesRepo.specsByCodes
+
+  private val hotStuffCodes: Set[Byte] =
+    Set(HotStuffVoteSpec.messageCode, QuorumCertificateSpec.messageCode, HotStuffProposalSpec.messageCode)
 
   override def encode(ctx: ChannelHandlerContext, msg: Message, out: util.List[AnyRef]): Unit = {
     val encodedMsg = msg match {
@@ -61,12 +64,14 @@ class MessageCodec(peerDatabase: PeerDatabase) extends MessageToMessageCodec[Raw
     out.add(encodedMsg)
   }
 
-  override def decode(ctx: ChannelHandlerContext, msg: RawBytes, out: util.List[AnyRef]): Unit = {
-    specsByCodes(msg.code).deserializeData(msg.data) match {
-      case Success(x) => out.add(x)
-      case Failure(e) => block(ctx, e)
-    }
-  }
+  override def decode(ctx: ChannelHandlerContext, msg: RawBytes, out: util.List[AnyRef]): Unit =
+    // A node without HotStuff has no consumer for these, so they are not parsed. The sender is not at fault.
+    if (!hotStuffEnabled && hotStuffCodes(msg.code)) log.trace(s"${id(ctx)} Discarding HotStuff message ${msg.code}")
+    else
+      specsByCodes(msg.code).deserializeData(msg.data) match {
+        case Success(x) => out.add(x)
+        case Failure(e) => block(ctx, e)
+      }
 
   protected def block(ctx: ChannelHandlerContext, e: Throwable): Unit = {
     peerDatabase.blacklistAndClose(ctx.channel(), s"Invalid message. ${e.getMessage}")

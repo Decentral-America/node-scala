@@ -1,16 +1,25 @@
 package com.decentralchain.network
 
+import com.decentralchain.account.Alias
 import com.decentralchain.common.state.ByteStr
+import com.decentralchain.common.utils.EitherExt2.*
+import com.decentralchain.db.WithDomain
+import com.decentralchain.db.WithState.AddrWithBalance
+import com.decentralchain.history.Domain
 import com.decentralchain.lang.ValidationError
+import com.decentralchain.lang.directives.values.V6
+import com.decentralchain.lang.v1.compiler.TestCompiler
 import com.decentralchain.state.Height
+import com.decentralchain.test.DomainPresets.RideV6
 import com.decentralchain.test.FreeSpec
+import com.decentralchain.transaction.Asset.IssuedAsset
 import com.decentralchain.transaction.{Transaction, TxHelpers}
 import com.decentralchain.transaction.TxValidationError.{AlreadyInTheState, GenericError}
 import com.decentralchain.transaction.smart.script.trace.TracedResult
 
 import scala.concurrent.duration.*
 
-class PendingTransactionRetrySpec extends FreeSpec {
+class PendingTransactionRetrySpec extends FreeSpec with WithDomain {
   private class Fixture(capacity: Int = 10) {
     var tip: Option[ByteStr]            = Some(ByteStr.fill(32)(1))
     var clock: Long                     = 0L
@@ -37,6 +46,46 @@ class PendingTransactionRetrySpec extends FreeSpec {
     f.retry.size shouldBe 0
     f.hold(tx(1)); f.hold(tx(2)); f.hold(tx(3))
     f.retry.size shouldBe 2
+  }
+
+  private def rejection(d: Domain, transaction: Transaction): ValidationError =
+    d.utxPool.putIfNew(transaction).resultE.left.value
+
+  private val sender    = TxHelpers.signer(10)
+  private val recipient = TxHelpers.secondAddress
+
+  "does not hold a transaction with an invalid signature" in withDomain(RideV6, AddrWithBalance.enoughBalances(sender)) { d =>
+    val signed  = TxHelpers.transfer(sender, recipient, 1)
+    val forged  = signed.copy(proofs = TxHelpers.transfer(sender, recipient, 2).proofs)
+    val error   = rejection(d, forged)
+    val pending = new Fixture
+
+    error.toString should include("Proof doesn't validate as signature")
+    pending.retry.hold(forged, None, error)
+    pending.retry.size shouldBe 0
+  }
+
+  "does not hold a transaction rejected by a script" in withDomain(RideV6, AddrWithBalance.enoughBalances(sender)) { d =>
+    d.appendBlock(TxHelpers.setScript(sender, TestCompiler(V6).compileExpression("false")))
+    val transfer = TxHelpers.transfer(sender, recipient, 1)
+    val error    = rejection(d, transfer)
+    val pending  = new Fixture
+
+    error.toString should include("TransactionNotAllowedByScript")
+    pending.retry.hold(transfer, None, error)
+    pending.retry.size shouldBe 0
+  }
+
+  "holds rejections that a later block can resolve" in withDomain(RideV6, AddrWithBalance.enoughBalances(sender)) { d =>
+    Seq(
+      TxHelpers.transfer(TxHelpers.signer(11), recipient, 1),                                          // no funds yet
+      TxHelpers.transfer(sender, TxHelpers.signer(11).toAddress, 1, IssuedAsset(ByteStr.fill(32)(9))), // asset not issued yet
+      TxHelpers.transfer(sender, Alias.create("not-yet").explicitGet(), 1),                            // alias not created yet
+      TxHelpers.leaseCancel(ByteStr.fill(32)(8), sender)                                               // lease not created yet
+    ).foreach { dependent =>
+      val error = rejection(d, dependent)
+      withClue(error)(PendingTransactionRetry.retryable(error) shouldBe true)
+    }
   }
 
   "does not re-validate while the tip has not moved" in {

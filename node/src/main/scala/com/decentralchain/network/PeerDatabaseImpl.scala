@@ -127,17 +127,23 @@ class PeerDatabaseImpl(settings: NetworkSettings, ticker: Ticker = Ticker.system
 
   override def detailedSuspended: immutable.Map[InetAddress, Long] = suspension.asMap().asScala.view.mapValues(_.toLong).toMap
 
-  private def resolvePeerAddress(addr: String): Seq[InetSocketAddress] = {
-    val uri = new URI(s"node://$addr")
-    require(uri.getPort > 0, s"invalid port ${uri.getPort}")
-    InetAddress
-      .getAllByName(uri.getHost)
-      .view
-      .map { ia =>
-        new InetSocketAddress(ia, uri.getPort)
-      }
-      .toSeq
-  }
+  // A known peer that does not resolve or parse is skipped: throwing here would fail the whole candidate selection.
+  private def resolvePeerAddress(addr: String): Seq[InetSocketAddress] =
+    try {
+      val uri = new URI(s"node://$addr")
+      require(uri.getPort > 0, s"invalid port ${uri.getPort}")
+      InetAddress
+        .getAllByName(uri.getHost)
+        .view
+        .map { ia =>
+          new InetSocketAddress(ia, uri.getPort)
+        }
+        .toSeq
+    } catch {
+      case NonFatal(e) =>
+        log.warn(s"Skipping known peer '$addr': ${e.toString}")
+        Nil
+    }
 
   override def nextCandidate(excluded: immutable.Set[InetSocketAddress]): Option[InetSocketAddress] = unverifiedPeers.synchronized {
     def excludeAddress(isa: InetSocketAddress): Boolean =

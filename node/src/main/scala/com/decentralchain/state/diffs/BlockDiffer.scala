@@ -5,7 +5,6 @@ import cats.syntax.either.*
 import com.decentralchain.account.Address
 import com.decentralchain.crypto
 import com.decentralchain.crypto.bls.BlsPublicKey
-import com.decentralchain.block.Block.BlockId
 import com.decentralchain.block.{Block, BlockSnapshot, FinalizationVoting, MicroBlock, MicroBlockSnapshot}
 import com.decentralchain.common.state.ByteStr
 import com.decentralchain.features.BlockchainFeatures
@@ -60,12 +59,14 @@ object BlockDiffer {
       txSignParCheck: Boolean = true
   ): Either[ValidationError, Result] = {
     challengedHitSource match {
-      case Some(hs) if snapshot.isEmpty =>
+      case Some(hs) =>
+        // The challenge is legitimate only if the original block, executed in full, has a wrong state hash. This holds on
+        // the light node path too: a served snapshot belongs to the challenging block and proves nothing about the original.
         fromBlockTraced(
           blockchain,
           maybePrevBlock,
           block.toOriginal,
-          snapshot,
+          None,
           constraint,
           hs,
           loadCacheData,
@@ -123,9 +124,6 @@ object BlockDiffer {
     // height switch is next after activation
     val ngHeight = blockchain.featureActivationHeight(BlockchainFeatures.NG).getOrElse(Height(Int.MaxValue))
 
-    // Shared with the miner's createInitialBlockSnapshot -- see carryFeeFromPreviousBlock.
-    val feeFromPreviousBlockE = carryFeeFromPreviousBlock(blockchain, maybePrevBlock)
-
     val initialFeeFromThisBlockE =
       if (stateHeight < ngHeight) {
         // before NG activation, miner immediately received all the fee from the block
@@ -133,44 +131,9 @@ object BlockDiffer {
       } else
         Right(Portfolio.empty)
 
-    val addressRewardsE: Either[String, (Portfolio, Map[Address, Portfolio], Map[Address, Portfolio])] = for {
-      daoAddress        <- blockchain.settings.functionalitySettings.daoAddressParsed
-      xtnBuybackAddress <- blockchain.settings.functionalitySettings.xtnBuybackAddressParsed
-    } yield {
-      val blockRewardShares = BlockRewardCalculator.getBlockRewardShares(
-        heightWithNewBlock,
-        blockchain.lastBlockReward.getOrElse(0L),
-        daoAddress,
-        xtnBuybackAddress,
-        blockchain
-      )
-      (
-        Portfolio.dcc(blockRewardShares.miner),
-        daoAddress.fold(Map[Address, Portfolio]())(addr => Map(addr -> Portfolio.dcc(blockRewardShares.daoAddress)).filter(_._2.balance > 0)),
-        xtnBuybackAddress.fold(Map[Address, Portfolio]())(addr =>
-          Map(addr -> Portfolio.dcc(blockRewardShares.xtnBuybackAddress)).filter(_._2.balance > 0)
-        )
-      )
-    }
-
     val blockchainWithNewBlock = SnapshotBlockchain(blockchain, StateSnapshot.empty, block, hitSource, 0, blockchain.lastBlockReward, None)
     val initSnapshotE          =
-      for {
-        feeFromPreviousBlock                             <- feeFromPreviousBlockE
-        initialFeeFromThisBlock                          <- initialFeeFromThisBlockE
-        totalFee                                         <- initialFeeFromThisBlock.combine(feeFromPreviousBlock)
-        (minerReward, daoPortfolio, xtnBuybackPortfolio) <- addressRewardsE
-        totalMinerReward                                 <- minerReward.combine(totalFee)
-        totalMinerPortfolio = Map(block.sender.toAddress -> totalMinerReward)
-        nonMinerRewardPortfolios <- Portfolio.combine(daoPortfolio, xtnBuybackPortfolio)
-        totalRewardPortfolios    <- Portfolio.combine(totalMinerPortfolio, nonMinerRewardPortfolios)
-        penalties                <- maybePrevBlock match {
-          case Some(prevBlock) => calculatePenalties(blockchain, prevBlock)
-          case None            => Map.empty[Address, Portfolio].asRight[String]
-        }
-        patchesSnapshot = leasePatchesSnapshot(blockchainWithNewBlock)
-        resultSnapshot <- rewardsWithPenalties(blockchainWithNewBlock, patchesSnapshot, totalRewardPortfolios, penalties)
-      } yield resultSnapshot
+      initialFeeFromThisBlockE.flatMap(initialBlockSnapshot(blockchain, blockchainWithNewBlock, maybePrevBlock, block.sender.toAddress, _))
 
     for {
       _            <- TracedResult(Either.cond(!verify || block.signatureValid(), (), GenericError(s"Block $block has invalid signature")))
@@ -187,6 +150,7 @@ object BlockDiffer {
       r <- snapshot match {
         case Some(BlockSnapshot(_, txSnapshots)) =>
           for {
+            _ <- TracedResult(checkSnapshotCount(block.transactionData.size, txSnapshots.size))
             _ <- TracedResult(validateCommitmentsOnSnapshotPath(blockchainWithNewBlock, block.transactionData))
           } yield apply(blockchainWithNewBlock, prevStateHash, initSnapshot, stateHeight >= ngHeight, block.transactionData, txSnapshots)
         case None =>
@@ -210,50 +174,32 @@ object BlockDiffer {
     } yield r
   }
 
-  // Blocks mined before the committedGeneratorsHash feature existed have this field unset
-  // (None) at period boundaries. Rejecting None as a mismatch would break sync for every
-  // historic boundary block, so validation is deliberately asymmetric:
-  //   - None      => always accepted, UNCONDITIONALLY, forever (see caveat below)
-  //   - Some(h)   => strictly validated: boundary blocks must carry the correct hash,
-  //                  non-boundary blocks must not carry one at all.
-  //
-  // IMPORTANT CAVEAT (confirmed by adversarial review, not yet closed): because None is
-  // accepted at every height with no feature-activation cutover, this check currently
-  // provides NO real enforcement -- any producer (outdated, buggy, or malicious) can omit
-  // the field at a real boundary and every other node accepts the block regardless.
-  // Committee integrity at boundaries is therefore NOT yet actually guaranteed by this
-  // mechanism on its own. This is a known, pre-existing gap in the original (recovered)
-  // design, already flagged as deferred hardening ("make committedGeneratorsHash mandatory
-  // at period-boundary heights once all producers are upgraded" -- not a regression
-  // introduced here. Closing it requires a coordinated activation-height rollout (a None at
-  // a boundary should become a hard rejection once all producers are confirmed upgraded),
-  // which is a rollout/governance decision, not purely a code change -- tracked as a
-  // follow-up, intentionally not implemented in this change.
+  /** The committedGeneratorsHash a block at `height` must carry if it carries one: defined only at the last height of a
+    * generation period (period.end, anchored to the DeterministicFinality activation height, so not
+    * "height % generationPeriodLength"), over the generators committed for the next period.
+    */
+  private[decentralchain] def expectedCommittedGeneratorsHash(blockchain: Blockchain, height: Height): Option[ByteStr] =
+    blockchain.generationPeriodOf(height).filter(_.end == height).map { period =>
+      val validators = blockchain.committedGenerators(period.next).sortBy(_._1.toString)
+      ByteStr(crypto.fastHash(validators.flatMap { case (addr, blsKey) => addr.bytes ++ blsKey.arr }.toArray))
+    }
+
+  // A present hash is always validated: it must be the expected one at a period boundary and absent elsewhere.
+  // A missing hash is rejected only at a boundary at or above enforceCommittedGeneratorsHashFromHeight; blocks
+  // below it (all history mined before the field existed) stay valid. See docs/decision-committed-generators-hash.md.
   private def checkCommittedGeneratorsHash(
       blockchain: Blockchain,
       height: Height,
       actual: Option[ByteStr]
-  ): TracedResult[ValidationError, Unit] =
-    actual match {
-      case None             => TracedResult(Right(()))
-      case Some(actualHash) =>
-        // A period boundary is the LAST height of a GenerationPeriod (period.end), not simply
-        // "height % generationPeriodLength == 0" -- see the matching comment in Miner.scala for
-        // why the naive modulo check is wrong on any chain where DeterministicFinality activates
-        // at a non-zero, non-period-aligned height.
-        val expected =
-          blockchain.generationPeriodOf(height).filter(_.end == height).map { period =>
-            val validators = blockchain.committedGenerators(period.next).sortBy(_._1.toString)
-            ByteStr(crypto.fastHash(validators.flatMap { case (addr, blsKey) => addr.bytes ++ blsKey.arr }.toArray))
-          }
-        TracedResult(
-          Either.cond(
-            expected.contains(actualHash),
-            (),
-            GenericError(s"committedGeneratorsHash mismatch at height $height: expected $expected, got $actual")
-          )
-        )
+  ): TracedResult[ValidationError, Unit] = {
+    lazy val expected = expectedCommittedGeneratorsHash(blockchain, height)
+    val required      = height.toInt >= blockchain.settings.functionalitySettings.enforceCommittedGeneratorsHashFromHeight
+    val valid         = actual match {
+      case None             => !required || expected.isEmpty
+      case Some(actualHash) => expected.contains(actualHash)
     }
+    TracedResult(Either.cond(valid, (), GenericError(s"committedGeneratorsHash mismatch at height $height: expected $expected, got $actual")))
+  }
 
   def fromMicroBlock(
       blockchain: Blockchain,
@@ -304,6 +250,7 @@ object BlockDiffer {
           // Same rogue-key exposure as the key-block snapshot branch in fromBlock, reachable by the
           // same light-node population -- see validateCommitmentsOnSnapshotPath.
           for {
+            _ <- TracedResult(checkSnapshotCount(micro.transactionData.size, txSnapshots.size))
             _ <- TracedResult(validateCommitmentsOnSnapshotPath(blockchain, micro.transactionData))
           } yield apply(blockchain, prevStateHash, StateSnapshot.empty, hasNg = true, micro.transactionData, txSnapshots)
         case None =>
@@ -339,19 +286,6 @@ object BlockDiffer {
   ): Either[String, StateSnapshot] =
     Portfolio.combine(penalties, rewards).flatMap(base.addBalances(_, blockchain))
 
-  private def calculatePenalties(blockchain: Blockchain, prevBlockId: BlockId): Either[String, Map[Address, Portfolio]] = {
-    val empty           = Map.empty[Address, Portfolio].asRight[String]
-    val parentBlockInfo = for {
-      prevHeight <- blockchain.heightOf(prevBlockId)
-      period     <- blockchain.generationPeriodOf(Height(prevHeight))
-      voting     <- blockchain.blockHeader(prevHeight).flatMap(_.header.finalizationVoting)
-    } yield (Height(prevHeight), period, voting)
-
-    parentBlockInfo.fold(empty) { case (prevHeight, period, voting) =>
-      calculatePenalties(blockchain, prevHeight, period, voting)
-    }
-  }
-
   private def calculatePenalties(blockchain: Blockchain, prevBlock: Block): Either[String, Map[Address, Portfolio]] = {
     val empty           = Map.empty[Address, Portfolio].asRight[String]
     val parentBlockInfo = for {
@@ -381,7 +315,14 @@ object BlockDiffer {
   ): Either[String, Map[Address, Portfolio]] = {
     val empty               = Map.empty[Address, Portfolio].asRight[String]
     lazy val committed      = blockchain.committedGenerators(prevBlockPeriod)
-    val penalizedGenerators = penalizedGeneratorIndexes(blockchain.settings.functionalitySettings, prevBlockHeight, prevBlockVoting)
+    val penalizedGenerators = penalizedGeneratorIndexes(
+      blockchain.settings.functionalitySettings,
+      prevBlockHeight,
+      prevBlockVoting,
+      // Only a previous-period proof needs the previous committee.
+      if (prevBlockVoting.hotstuffConflicts.forall(_.committeeEpoch == prevBlockPeriod.index)) ConflictIndexMapping.Identity
+      else ConflictIndexMapping(blockchain, prevBlockPeriod)
+    )
     penalizedGenerators.foldLeft(empty) {
       case (r @ Left(_), _)      => r
       case (Right(r), generator) =>
@@ -404,14 +345,21 @@ object BlockDiffer {
     * burn `DepositInDcclets` per entry. Before this was shared, the supply side counted only T0 `conflict` entries, so
     * a HotStuff forfeiture debited the balance but left the recorded total supply unchanged.
     */
-  def penalizedGeneratorIndexes(fs: FunctionalitySettings, votingBlockHeight: Height, voting: FinalizationVoting): Seq[GeneratorIndex] =
-    voting.conflict.map(_.endorserIndex) ++
-      (if (votingBlockHeight.toInt >= fs.hotStuffEquivocationPenaltyHeight) voting.hotstuffConflicts.map(p => GeneratorIndex(p.voterIndex))
-       else Seq.empty)
+  def penalizedGeneratorIndexes(
+      fs: FunctionalitySettings,
+      votingBlockHeight: Height,
+      voting: FinalizationVoting,
+      mapping: ConflictIndexMapping
+  ): Seq[GeneratorIndex] =
+    if (votingBlockHeight.toInt >= fs.hotStuffEquivocationPenaltyHeight) mapping.conflictIndexes(voting)
+    else voting.conflict.map(_.endorserIndex)
 
   /** Total DCC burned by the block after `votingBlockHeight`: one generation deposit per penalized generator. */
   def forfeitedDeposits(fs: FunctionalitySettings, votingBlockHeight: Height, voting: Option[FinalizationVoting]): Long =
-    voting.fold(0L)(v => penalizedGeneratorIndexes(fs, votingBlockHeight, v).size.toLong * CommitToGenerationTransaction.DepositInDcclets)
+    // Only the number matters here: a validated block maps every proof to exactly one committee member.
+    voting.fold(0L)(v =>
+      penalizedGeneratorIndexes(fs, votingBlockHeight, v, ConflictIndexMapping.Identity).size.toLong * CommitToGenerationTransaction.DepositInDcclets
+    )
 
   def maybeApplySponsorship(blockchain: Blockchain, sponsorshipEnabled: Boolean, transactionFee: (Asset, Long)): (Asset, Long) =
     transactionFee match {
@@ -489,45 +437,70 @@ object BlockDiffer {
       Right(Portfolio.empty)
   }
 
+  /** The balance changes a block makes before its first transaction: the carried fee, the reward shares, the penalties
+    * of the previous block's misbehaving generators and the lease patches.
+    *
+    * SINGLE SOURCE OF TRUTH for the appender (`fromBlockTraced`) and the miner (`createInitialBlockSnapshot`): any
+    * difference between the two is a different state hash for the same block.
+    *
+    * @param blockchain
+    *   the state the new block references; its `lastBlockReward` is the reward at the new block's height
+    * @param blockchainWithNewBlock
+    *   the same state at the new block's height, which the lease patches are keyed on
+    * @param feeFromThisBlock
+    *   the block's own transaction fees, non-zero only before NG
+    */
+  private def initialBlockSnapshot(
+      blockchain: Blockchain,
+      blockchainWithNewBlock: Blockchain,
+      maybePrevBlock: Option[Block],
+      miner: Address,
+      feeFromThisBlock: Portfolio
+  ): Either[String, StateSnapshot] =
+    for {
+      feeFromPreviousBlock <- carryFeeFromPreviousBlock(blockchain, maybePrevBlock)
+      daoAddress           <- blockchain.settings.functionalitySettings.daoAddressParsed
+      xtnBuybackAddress    <- blockchain.settings.functionalitySettings.xtnBuybackAddressParsed
+      rewardShares = BlockRewardCalculator.getBlockRewardShares(
+        Height(blockchain.height + 1),
+        blockchain.lastBlockReward.getOrElse(0L),
+        daoAddress,
+        xtnBuybackAddress,
+        blockchain
+      )
+      totalFee    <- feeFromThisBlock.combine(feeFromPreviousBlock)
+      minerReward <- Portfolio.dcc(rewardShares.miner).combine(totalFee)
+      // Added per address: the miner, DAO and buyback addresses may coincide
+      daoAndBuyback <- Portfolio.combine(
+        daoAddress.map(_ -> Portfolio.dcc(rewardShares.daoAddress)).toMap,
+        xtnBuybackAddress.map(_ -> Portfolio.dcc(rewardShares.xtnBuybackAddress)).toMap
+      )
+      rewards   <- Portfolio.combine(Map(miner -> minerReward), daoAndBuyback)
+      penalties <- maybePrevBlock.fold(Map.empty[Address, Portfolio].asRight[String])(calculatePenalties(blockchain, _))
+      // Zero amounts write no balance entry, so empty portfolios need no filtering
+      snapshot <- rewardsWithPenalties(blockchainWithNewBlock, leasePatchesSnapshot(blockchainWithNewBlock), rewards, penalties)
+    } yield snapshot
+
   def createInitialBlockSnapshot(
       blockchainUpdater: CompleteBlockchainUpdater,
       reference: ByteStr,
       miner: Address
   ): Either[ValidationError, StateSnapshot] = {
+    // Its lastBlockReward is the new block's reward. `computeNextReward` is not: for a competitor of the liquid block
+    // it is the reward one height further.
     val blockchain = blockchainUpdater.referencedBlockchain(reference)
 
-    // The appender computes the very same quantity via `carryFeeFromPreviousBlock` against the same
-    // pinned blockchain and the block that `reference` names, so the miner MUST use the identical
-    // formula -- including the pre-sponsorship recompute branch. Reading
-    // `blockchain.carryFee(Some(reference))` here instead (as this did until 2026-09-03) silently
-    // credited 0 below `sponsorshipHeight` while the appender credited the real carry, which is the
-    // root cause of the height-2640 stall. See `carryFeeFromPreviousBlock`'s docs.
-    //
-    // `referencedBlock` resolves exactly what the appender passes as `maybePrevBlock`: a block in
-    // the open liquid period (the usual case -- `Miner.forgeBlock` references the last microblock's
-    // `totalBlockId`), else the last persisted block when `reference` names it.
+    // `referencedBlock` resolves exactly what the appender passes as `maybePrevBlock`: a block in the open liquid
+    // period (the usual case -- `Miner.forgeBlock` references the last microblock's `totalBlockId`), else the last
+    // persisted block when `reference` names it.
     val referencedBlock = blockchainUpdater.referencedBlock(reference)
 
-    val daoAddress        = blockchain.settings.functionalitySettings.daoAddressParsed.toOption.flatten
-    val xtnBuybackAddress = blockchain.settings.functionalitySettings.xtnBuybackAddressParsed.toOption.flatten
-
-    val rewardShares = BlockRewardCalculator.getBlockRewardShares(
-      Height(blockchain.height + 1),
-      blockchainUpdater.computeNextReward.getOrElse(0),
-      daoAddress,
-      xtnBuybackAddress,
-      blockchain
+    // The new block does not exist yet, so the referenced one stands in to raise the height for the lease patches
+    val blockchainWithNewBlock = referencedBlock.fold(blockchain)(
+      SnapshotBlockchain(blockchain, StateSnapshot.empty, _, ByteStr.empty, 0, blockchain.lastBlockReward, None)
     )
 
-    for {
-      feeFromPreviousBlock <- carryFeeFromPreviousBlock(blockchain, referencedBlock).leftMap(GenericError(_))
-      minerReward          <- Portfolio.dcc(rewardShares.miner).combine(feeFromPreviousBlock).leftMap(GenericError(_))
-      resultPf = Map(miner -> minerReward) ++
-        daoAddress.map(_ -> Portfolio.dcc(rewardShares.daoAddress)) ++
-        xtnBuybackAddress.map(_ -> Portfolio.dcc(rewardShares.xtnBuybackAddress))
-      penaltiesPf   <- calculatePenalties(blockchain, reference).leftMap(GenericError(_))
-      withPenalties <- rewardsWithPenalties(blockchain, StateSnapshot.empty, resultPf.filterNot(_._2.isEmpty), penaltiesPf).leftMap(GenericError(_))
-    } yield withPenalties
+    initialBlockSnapshot(blockchain, blockchainWithNewBlock, referencedBlock, miner, Portfolio.empty).leftMap(GenericError(_))
   }
 
   def computeInitialStateHash(blockchain: Blockchain, initSnapshot: StateSnapshot, prevStateHash: ByteStr): ByteStr = {
@@ -624,6 +597,10 @@ object BlockDiffer {
       }
   }
 
+  /** A peer-supplied snapshot list is zipped with the transactions, which would silently drop the excess of either one. */
+  private[state] def checkSnapshotCount(transactions: Int, snapshots: Int): Either[ValidationError, Unit] =
+    Either.cond(transactions == snapshots, (), SnapshotCountMismatch(transactions, snapshots))
+
   /** Security-critical re-validation for the light-node (peer-supplied snapshot) path.
     *
     * The snapshot branch of [[fromBlock]] folds a serving peer's per-transaction snapshots straight
@@ -636,7 +613,7 @@ object BlockDiffer {
     * That is not caught by any downstream check:
     *   - the state hash is computed OVER the peer's own snapshot, so it matches whatever the peer
     *     sent (and `nextCommittedGenerators` is excluded from the per-tx hash entirely);
-    *   - `committedGeneratorsHash` is optional (`None` is accepted unconditionally at every
+    *   - `committedGeneratorsHash` is optional unless enforced (below the enforcement height `None` is accepted at every
     *     height), so it provides no enforcement of its own;
     *   - persistence reads the key from `txn.endorserPublicKey` (see `Caches.scala`), i.e. straight
     *     off the unvalidated transaction.
@@ -666,9 +643,8 @@ object BlockDiffer {
     *     peer's snapshot and `TxMeta.Status.fromProtobuf` maps ANY unrecognized value to `Elided`
     *     (`case _ => Elided`);
     *   - keying off `hasChallenge` (`block.header.challengedHeader.isDefined`) failed too: the block
-    *     header is peer-supplied, and the challenge-legitimacy re-derivation in [[fromBlock]] is
-    *     gated on `snapshot.isEmpty`, so on the snapshot path a declared challenge is NEVER verified.
-    *     A peer that wins a normal PoS slot can simply set `challengedHeader` to disable the check.
+    *     header is peer-supplied. [[fromBlock]] verifies a declared challenge only for callers that pass
+    *     `challengedHitSource`, and this check does not depend on that.
     *
     * Neither is caught downstream: `TxStateSnapshotHashBuilder` excludes `nextCommittedGenerators`
     * from the per-tx hash by design, and the snapshot fold merges `txSnapshot` unconditionally (only

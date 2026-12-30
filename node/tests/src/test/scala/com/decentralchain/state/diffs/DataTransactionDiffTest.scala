@@ -10,7 +10,7 @@ import com.decentralchain.state.{BinaryDataEntry, BooleanDataEntry, IntegerDataE
 import com.decentralchain.test.*
 import com.decentralchain.test.DomainPresets.RideV3
 import com.decentralchain.transaction.Asset.Dcc
-import com.decentralchain.transaction.{GenesisTransaction, TxHelpers}
+import com.decentralchain.transaction.{DataTransaction, GenesisTransaction, TxHelpers, TxVersion}
 
 class DataTransactionDiffTest extends PropSpec with WithDomain {
 
@@ -105,5 +105,19 @@ class DataTransactionDiffTest extends PropSpec with WithDomain {
     assertDiffEi(Seq(block(Seq(genesis))), block(Seq(data)), settings) { blockDiffEi =>
       blockDiffEi should produce("Data Transaction feature has not been activated")
     }
+  }
+
+  property("keys that encode to the same bytes are duplicates") {
+    val sender                            = TxHelpers.signer(1)
+    def tx(first: String, second: String) =
+      DataTransaction.selfSigned(TxVersion.V1, sender, Seq(IntegerDataEntry(first, 1), IntegerDataEntry(second, 2)), 1.dcc.toLong, 0L)
+
+    // Unpaired surrogates have no UTF-8 form: each is written as "?"
+    Seq("\ud800" -> "\udc00", "\ud800" -> "?", "a\ud800" -> "a\ud801").foreach { (first, second) =>
+      first should not be second
+      tx(first, second) should produce("Duplicated keys")
+    }
+    // Paired surrogates, outside the BMP, are distinct keys
+    tx("\ud83d\ude00", "\ud83d\ude01") should beRight
   }
 }

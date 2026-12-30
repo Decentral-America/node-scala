@@ -18,9 +18,22 @@ import monix.eval.Task
 import monix.execution.Scheduler
 import org.influxdb.dto.Point
 
+import java.net.InetSocketAddress
 import scala.util.{Left, Right}
 
 object ExtensionAppender extends ScorexLogging {
+
+  private val FinalizedRollbackRefusal = "Refusing to roll back below the finalized height"
+
+  /** The finalized height a peer's fork would roll back below, if deterministic finality (feature 25) is active at that height.
+    *
+    * This applies to peers only: an operator can still roll back with `/debug/rollback`, so the check does not belong in
+    * `BlockchainUpdater.removeAfter`.
+    */
+  private def finalizedHeightAbove(blockchain: Blockchain, commonBlockHeight: Int): Option[Height] =
+    blockchain.finalizedHeight.filter { finalized =>
+      commonBlockHeight < finalized.toInt && blockchain.isFeatureActivated(BlockchainFeatures.DeterministicFinality, finalized.toInt)
+    }
 
   def apply(
       blockchainUpdater: BlockchainUpdater & Blockchain,
@@ -48,7 +61,10 @@ object ExtensionAppender extends ScorexLogging {
 
                 val droppedBlocksEi = for {
                   commonBlockHeight <- blockchainUpdater.heightOf(lastCommonBlockId).toRight(GenericError("Fork contains no common parent"))
-                  droppedBlocks     <- {
+                  _                 <- finalizedHeightAbove(blockchainUpdater, commonBlockHeight)
+                    .map(finalized => GenericError(s"$FinalizedRollbackRefusal: common block height $commonBlockHeight, finalized height $finalized"))
+                    .toLeft(())
+                  droppedBlocks <- {
                     if (commonBlockHeight < initialHeight)
                       blockchainUpdater.removeAfter(lastCommonBlockId)
                     else Right(Seq.empty)
@@ -90,8 +106,8 @@ object ExtensionAppender extends ScorexLogging {
                       .collectFirst { case ((b, Left(e)), i) => (i, b, e) }
                       .fold[Either[ValidationError, Unit]](Right(())) { case (i, declinedBlock, e) =>
                         e match {
-                          case _: TxValidationError.BlockFromFuture =>
-                          case _                                    => invalidBlocks.add(declinedBlock.id(), e)
+                          case _: TxValidationError.BlockFromFuture | _: TxValidationError.SnapshotCountMismatch =>
+                          case _ => invalidBlocks.add(declinedBlock.id(), e)
                         }
 
                         newBlocks.view
@@ -152,6 +168,14 @@ object ExtensionAppender extends ScorexLogging {
         val errorMessage = s"${id(ch)} Error appending extension ${formatBlocks(extensionBlocks.blocks)}: $ve"
 
         ve match {
+          case GenericError(reason) if reason.startsWith(FinalizedRollbackRefusal) =>
+            // Suspend, not blacklist: an honest node on a minority fork must be able to reconnect once its operator rolls it back.
+            log.warn(s"${id(ch)} $reason. Suspending the peer")
+            ch.remoteAddress() match {
+              case address: InetSocketAddress => peerDatabase.suspend(address)
+              case _                          =>
+            }
+            ch.close()
           case _: TxValidationError.BlockFromFuture =>
             // don't blacklist on block from future
             log.debug(errorMessage)

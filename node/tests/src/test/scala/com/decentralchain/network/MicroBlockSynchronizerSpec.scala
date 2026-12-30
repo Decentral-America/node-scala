@@ -6,6 +6,7 @@ import com.decentralchain.test.FreeSpec
 import com.decentralchain.{BlockGen, RxScheduler}
 import io.netty.channel.Channel
 import io.netty.channel.embedded.EmbeddedChannel
+import monix.eval.Coeval
 import monix.reactive.Observable
 import monix.reactive.subjects.PublishSubject as PS
 
@@ -17,6 +18,9 @@ class MicroBlockSynchronizerSpec extends FreeSpec with RxScheduler with BlockGen
   val defaultSettings = MicroblockSynchronizerSettings(1.second, 1.minute, 1.minute)
 
   private def withMs(
+      useSnapshots: Boolean = false,
+      microSnapshots: PS[(Channel, MicroBlockSnapshotResponse)] = PS[(Channel, MicroBlockSnapshotResponse)]()
+  )(
       f: (
           PS[ByteStr],
           PS[(Channel, MicroBlockInv)],
@@ -28,8 +32,8 @@ class MicroBlockSynchronizerSpec extends FreeSpec with RxScheduler with BlockGen
     val lastBlockIds   = PS[ByteStr]()
     val microInvs      = PS[(Channel, MicroBlockInv)]()
     val microResponses = PS[(Channel, MicroBlockResponse)]()
-    val microSnapshots = PS[(Channel, MicroBlockSnapshotResponse)]()
-    val (r, _)         = MicroBlockSynchronizer(defaultSettings, false, peers, lastBlockIds, microInvs, microResponses, microSnapshots, testScheduler)
+    val (r, _)         =
+      MicroBlockSynchronizer(defaultSettings, Coeval(useSnapshots), peers, lastBlockIds, microInvs, microResponses, microSnapshots, testScheduler)
     try {
       f(lastBlockIds, microInvs, microResponses, r)
     } finally {
@@ -40,7 +44,7 @@ class MicroBlockSynchronizerSpec extends FreeSpec with RxScheduler with BlockGen
     }
   }
 
-  "should request and propagate next microblock" in withMs { (lastBlockIds, microInvs, microResponses, r) =>
+  "should request and propagate next microblock" in withMs() { (lastBlockIds, microInvs, microResponses, r) =>
     val microblockData = newItems(r)
     val ch             = new EmbeddedChannel()
     test(for {
@@ -52,7 +56,25 @@ class MicroBlockSynchronizerSpec extends FreeSpec with RxScheduler with BlockGen
     } yield ())
   }
 
-  "should re-request next block if a previous one failed" in withMs { (lastBlockIds, microInvs, microResponses, r) =>
+  "should request a microblock snapshot and attach it while snapshots are in use" in {
+    val microSnapshots = PS[(Channel, MicroBlockSnapshotResponse)]()
+    withMs(useSnapshots = true, microSnapshots = microSnapshots) { (lastBlockIds, microInvs, microResponses, r) =>
+      val microblockData = newItems(r)
+      val ch             = new EmbeddedChannel()
+      val snapshot       = MicroBlockSnapshotResponse(byteStr(1), Seq.empty)
+      test(for {
+        _ <- send(lastBlockIds)(byteStr(0))
+        _ <- send(microInvs)((ch, MicroBlockInv(signer, byteStr(1), byteStr(0))))
+        _ = ch.readOutbound[MicroBlockRequest] shouldBe MicroBlockRequest(byteStr(1))
+        _ <- send(microResponses)((ch, MicroBlockResponse(microBlock(1, 0))))
+        _ = ch.readOutbound[MicroSnapshotRequest] shouldBe MicroSnapshotRequest(byteStr(1))
+        _ = microblockData() shouldBe empty
+        _ <- send(microSnapshots)((ch, snapshot))
+      } yield microblockData().map(_._3) shouldBe Seq(Some(ch -> snapshot)))
+    }
+  }
+
+  "should re-request next block if a previous one failed" in withMs() { (lastBlockIds, microInvs, microResponses, r) =>
     val microblockDatas = newItems(r)
     val ch              = new EmbeddedChannel()
     val ch2             = new EmbeddedChannel()
@@ -71,7 +93,7 @@ class MicroBlockSynchronizerSpec extends FreeSpec with RxScheduler with BlockGen
     })
   }
 
-  "should not request the same micro if received before" in withMs { (lastBlockIds, microInvs, microResponses, _) =>
+  "should not request the same micro if received before" in withMs() { (lastBlockIds, microInvs, microResponses, _) =>
     val ch = new EmbeddedChannel()
     test(for {
       _ <- send(lastBlockIds)(byteStr(0))
@@ -83,7 +105,7 @@ class MicroBlockSynchronizerSpec extends FreeSpec with RxScheduler with BlockGen
     } yield Option(ch.readOutbound[MicroBlockRequest]) shouldBe None)
   }
 
-  "should not request forked microblocks" in withMs { (lastBlockIds, microInvs, _, _) =>
+  "should not request forked microblocks" in withMs() { (lastBlockIds, microInvs, _, _) =>
     val ch  = new EmbeddedChannel()
     val ch2 = new EmbeddedChannel()
     test(for {
@@ -94,7 +116,7 @@ class MicroBlockSynchronizerSpec extends FreeSpec with RxScheduler with BlockGen
     } yield Option(ch2.readOutbound[MicroBlockRequest]) shouldBe None)
   }
 
-  "should remember inv to make a request later" in withMs { (lastBlockIds, microInvs, microResponses, _) =>
+  "should remember inv to make a request later" in withMs() { (lastBlockIds, microInvs, microResponses, _) =>
     val ch  = new EmbeddedChannel()
     val ch2 = new EmbeddedChannel()
     test(for {

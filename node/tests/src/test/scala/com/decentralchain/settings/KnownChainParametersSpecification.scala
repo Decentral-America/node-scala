@@ -53,6 +53,34 @@ class KnownChainParametersSpecification extends FlatSpec {
     e.getMessage should include("conflicts with the value 60000")
   }
 
+  "the cross-period evidence height" should "be unscheduled on every known chain, and refuse a configured height" in {
+    FunctionalitySettings().hotStuffCrossPeriodEvidenceHeight shouldBe Int.MaxValue
+    dccTestnet("").functionalitySettings.hotStuffCrossPeriodEvidenceHeight shouldBe Int.MaxValue
+    for (sig <- KnownChainParameters.byGenesisSignature.keys)
+      KnownChainParameters
+        .enforce(Some(sig), FunctionalitySettings(hotStuffCrossPeriodEvidenceHeight = 100000))
+        .left
+        .map(_.contains("hot-stuff-cross-period-evidence-height = 100000 conflicts")) shouldBe Left(true)
+  }
+
+  "the committed-generators-hash enforcement height" should "be off by default and read from its config key" in {
+    FunctionalitySettings().enforceCommittedGeneratorsHashFromHeight shouldBe Int.MaxValue
+    KnownChainParameters.enforce(None, FunctionalitySettings(enforceCommittedGeneratorsHashFromHeight = 500)) shouldBe
+      Right(FunctionalitySettings(enforceCommittedGeneratorsHashFromHeight = 500))
+  }
+
+  it should "be pinned off on testnet and stagenet, and left to the config on mainnet" in {
+    dccTestnet("").functionalitySettings.enforceCommittedGeneratorsHashFromHeight shouldBe Int.MaxValue
+    val e = the[ConfigReaderException[?]] thrownBy dccTestnet("enforce-committed-generators-hash-from-height = 500000")
+    e.getMessage should include("enforce-committed-generators-hash-from-height = 500000 conflicts")
+    KnownChainParameters
+      .enforce(Some(KnownChainParameters.DccStagenetGenesis), FunctionalitySettings(enforceCommittedGeneratorsHashFromHeight = 500000))
+      .isLeft shouldBe true
+    KnownChainParameters
+      .enforce(Some(KnownChainParameters.DccMainnetGenesis), FunctionalitySettings(enforceCommittedGeneratorsHashFromHeight = 500000))
+      .map(_.enforceCommittedGeneratorsHashFromHeight) shouldBe Right(500000)
+  }
+
   "an unknown chain" should "keep exactly what is configured (defaults = hardened from genesis)" in {
     KnownChainParameters.enforce(None, FunctionalitySettings()) shouldBe Right(FunctionalitySettings())
     FunctionalitySettings().finalityHardeningHeight shouldBe 0

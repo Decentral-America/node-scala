@@ -12,6 +12,8 @@ class LightNodeRollbackSuite extends BaseFunSuite with TransferSending {
     NodeConfigs.newBuilder
       .overrideBase(_.quorum(0))
       .overrideBase(_.preactivatedFeatures((14, Height(1000000))))
+      // a light node requests peer snapshots only once blocks carry state hashes
+      .overrideBase(_.raw("dcc.blockchain.custom.functionality.light-node-block-fields-absence-interval = 0"))
       .withDefault(1)
       .withSpecial(1, _.lightNode)
       .buildNonConflicting()

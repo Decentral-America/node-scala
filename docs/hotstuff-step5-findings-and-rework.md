@@ -155,3 +155,20 @@ a proper pacemaker. If no → Option B, and T2-as-HotStuff is descoped.
 - [ ] External audit before any mainnet enable (of the shipped model, or the reworked one if Option A).
 - The five fixed transport/model/height bugs and the observability (`hotStuffFinalizedHeight`,
   instrumentation) carry forward regardless of A/B.
+
+## 6. Disposition of the deferred items (ECO-2465, 2026-12-30)
+
+HotStuff stays disabled on mainnet (owner decision 2026-12-26) and a mainnet node refuses to load with it
+enabled, so no item below has a safety effect on mainnet. None of these dispositions is a safety argument for
+enabling it there.
+
+| Id | Item | Disposition | Reason |
+|----|------|-------------|--------|
+| HS-L1 | view = block height | Accept | Still the happy path: view is the settled height and its generator proposes. A leader timeout advances the view without the height, and the vote height is derived from the block id, so the defects this mapping caused (#2, #5) do not return. |
+| HS-L2 | single-active-view pacemaker | Accept | Leader rotation on timeout is wired (`onRoundTimerTick`), but the happy path still proposes once per settled height whatever view the pacemaker is in, so more than one view can be in flight. It costs responsiveness and wasted rounds. Making it strict is the Option A rewrite of §4. |
+| HS-L3 | P3 frame cap | Fix (done) | `QuorumCertificateSpec` is capped at 256 + 5 * 1024 bytes and `HotStuffProposalSpec` at 64 bytes more, down from the 100 MB frame limit (ECO-2669). `HotStuffMessagesSpecification` shows a 128-signer certificate and its proposal pass and oversize messages close the connection (ECO-2465). |
+| HS-L4 | re-proposal without a QC | Accept, later improvement | On a timeout the new leader re-proposes its highest certified, uncommitted block, and otherwise the current settled tip. A proposal that never got a certificate is not remembered. Liveness only. |
+| HS-L5 | pipelining | Accept, later improvement | Each block goes through prepare, pre-commit and commit with its own certificates; phases are not chained across views. Throughput and latency only. |
+| HS-L6 | last heights of a replaced committee | Record, decide in ECO-2710 | Found by reading `expectedLeaderIndexes`, not reproduced. A height of the old committee that is voted on after the tip has entered the new one can only be proposed by its own generator in view = height: the rotated leader comes from the new committee, and with no shared member it cannot authenticate a proposal for the old one. Such a height may get no HotStuff certificate. A commit of a later block covers it as an ancestor. |
+
+The only item marked Fix is already done, so this ticket opens no new task. ECO-2710 collects these ids.

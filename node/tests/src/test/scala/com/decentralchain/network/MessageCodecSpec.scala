@@ -35,6 +35,48 @@ class MessageCodecSpec extends FreeSpec {
     }
   }
 
+  "drops HotStuff messages without decoding them when HotStuff is disabled" in {
+    Seq(HotStuffVoteSpec, QuorumCertificateSpec, HotStuffProposalSpec).foreach { spec =>
+      var blockCalls = 0
+      val codec      = new MessageCodec(PeerDatabase.NoOp, hotStuffEnabled = false) {
+        override def block(ctx: ChannelHandlerContext, e: Throwable): Unit = blockCalls += 1
+      }
+      val ch = new EmbeddedChannel(codec)
+
+      // Not valid protobuf: an attempt to decode it would call block()
+      ch.writeInbound(RawBytes(spec.messageCode, Array.fill[Byte](16)(-1)))
+
+      ch.readInbound[AnyRef]() shouldBe null
+      blockCalls shouldBe 0
+    }
+  }
+
+  "still decodes other messages when HotStuff is disabled" in {
+    val ch = new EmbeddedChannel(new MessageCodec(PeerDatabase.NoOp, hotStuffEnabled = false))
+    ch.writeInbound(RawBytes.from(ScoreSpec, BigInt(42)))
+    ch.readInbound[BigInt]() shouldBe BigInt(42)
+  }
+
+  "consensus message caps fit the largest certificate and stay far below the frame limit" in {
+    val blockId = ByteStr(Array.fill[Byte](32)(7))
+    val sig     = ByteStr(Array.fill[Byte](96)(3))
+    Seq(128, QuorumCertificateSpec.MaxSigners).foreach { signers =>
+      val qc = QuorumCertificate(
+        Int.MaxValue,
+        HotStuffPhase.HOTSTUFF_PHASE_COMMIT,
+        blockId,
+        Height(Int.MaxValue),
+        (0 until signers).map(Int.MaxValue - _),
+        sig,
+        Int.MaxValue
+      )
+      QuorumCertificateSpec.serializeData(qc).length should be <= QuorumCertificateSpec.maxLength
+      HotStuffProposalSpec.serializeData(HotStuffProposal(Int.MaxValue, blockId, Some(qc))).length should be <= HotStuffProposalSpec.maxLength
+    }
+    HotStuffProposalSpec.maxLength should be < 16 * 1024
+    MicroBlockSnapshotResponseSpec.maxLength should be < NetworkServer.MaxFrameLength
+  }
+
   "should block a sender of invalid messages" in {
     val codec = new SpyingMessageCodec
     val ch    = new EmbeddedChannel(codec)

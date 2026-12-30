@@ -2,6 +2,7 @@ package com.decentralchain.transaction.validation.impl
 
 import scala.util.Try
 
+import com.decentralchain.common.state.ByteStr
 import com.decentralchain.features.BlockchainFeatures
 import com.decentralchain.lang.v1.ContractLimits
 import com.decentralchain.state.{BinaryDataEntry, Blockchain, BooleanDataEntry, DataEntry, EmptyDataEntry, IntegerDataEntry, StringDataEntry}
@@ -19,7 +20,8 @@ object DataTxValidator extends TxValidator[DataTransaction] {
       V.cond(data.length <= MaxEntryCount, TxValidationError.TooBigArray),
       V.cond(tx.data.forall(entrySizeIsValidStatic), TxValidationError.TooBigArray),
       V.cond(data.forall(_.key.nonEmpty), TxValidationError.EmptyDataKey),
-      V.cond(data.map(_.key) == data.map(_.key).distinct, TxValidationError.DuplicatedDataKeys),
+      // Compared as written and stored: distinct strings with unpaired surrogates encode to the same UTF-8 bytes
+      V.cond(data.map(e => ByteStr(e.key.utf8Bytes)).distinct.length == data.length, TxValidationError.DuplicatedDataKeys),
       V.cond(tx.version > TxVersion.V1 || tx.data.forall(!_.isEmpty), GenericError("Empty data is not allowed in V1"))
     )
   }

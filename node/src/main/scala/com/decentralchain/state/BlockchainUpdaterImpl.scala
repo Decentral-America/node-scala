@@ -475,7 +475,17 @@ class BlockchainUpdaterImpl(
                         at = newHeight,
                         latestFinalized = currentFinalizedHeight,
                         maxRollbackLength = maxSyncRollbackLength
-                      )
+                      ),
+                      proofMapping = this
+                        .generationPeriodOf(newHeight)
+                        .filter(
+                          HotStuffCrossPeriod.acceptsPreviousPeriod(
+                            blockchain.settings.functionalitySettings.hotStuffCrossPeriodEvidenceHeight,
+                            _,
+                            newHeight
+                          )
+                        )
+                        .fold(ConflictIndexMapping.Identity)(ConflictIndexMapping(blockchain, _))
                     )
                   )
                 )
@@ -598,25 +608,27 @@ class BlockchainUpdaterImpl(
             Left(MicroBlockAppendError("It doesn't reference last known microBlock(which exists)", microBlock))
           case _ =>
             for {
-              _                                         <- microBlock.signaturesValid()
-              (totalBlock, referencedComputedStateHash) <- ng
+              _                                                          <- microBlock.signaturesValid()
+              (totalBlock, referencedComputedStateHash, liquidConflicts) <- ng
                 .liquidBlockOf(microBlock.reference)
                 .toRight(GenericError(s"No referenced block exists: $microBlock"))
                 .map { lb =>
                   val accumulatedBlock = lb.block
-                  Block
+                  val total            = Block
                     .create(
                       accumulatedBlock,
                       accumulatedBlock.transactionData ++ microBlock.transactionData,
                       microBlock.totalResBlockSig,
                       microBlock.stateHash,
                       FinalizationVoting.combine(accumulatedBlock.header.finalizationVoting, microBlock.finalizationVoting)
-                    ) -> lb.data.liquidStateHash
+                    )
+                  val conflicts = accumulatedBlock.header.finalizationVoting.fold(Seq.empty)(_.conflict)
+                  (total, lb.data.liquidStateHash, conflicts.map(_.endorserIndex).toSet)
                 }
               _ <- Either.raiseUnless(totalBlock.signatureValid()) {
                 MicroBlockAppendError("Invalid total block signature", microBlock)
               }
-              b                 <- appender.validateFinalizationVoting(totalBlock, rocksdb, ng.finalizationState.generatorSet)
+              b                 <- appender.validateFinalizationVoting(totalBlock, rocksdb, ng.finalizationState.generatorSet, liquidConflicts)
               blockDifferResult <- BlockDiffer.fromMicroBlock(
                 this,
                 rocksdb.lastBlockTimestamp,

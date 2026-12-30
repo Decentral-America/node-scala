@@ -23,6 +23,7 @@ import com.decentralchain.settings.DCCSettings
 import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult
 import com.decentralchain.state.ParSignatureChecker.sigverify
 import com.decentralchain.state.appender.BlockAppender
+import com.decentralchain.state.diffs.BlockDiffer
 import com.decentralchain.state.{BlockEndorser, Blockchain, BlockchainUpdaterImpl, Height, ParSignatureChecker}
 import com.decentralchain.transaction.TxValidationError.GenericError
 import com.decentralchain.transaction.smart.script.trace.TracedResult
@@ -409,7 +410,7 @@ object Importer extends ScorexLogging {
               stateHash = None,
               challengedHeader = None,
               finalizationVoting = None,
-              committedGeneratorsHash = None
+              committedGeneratorsHash = BlockDiffer.expectedCommittedGeneratorsHash(blockchainUpdater, Height(blockchainUpdater.height + 1))
             ),
             ByteStr.empty,
             Nil

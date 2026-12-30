@@ -2,23 +2,35 @@ package com.decentralchain.state.diffs
 
 import com.decentralchain.TestValues
 import com.decentralchain.account.KeyPair
-import com.decentralchain.block.{Block, BlockSnapshot}
+import com.decentralchain.block.{Block, BlockEndorsement, BlockSnapshot, FinalizationVoting}
 import com.decentralchain.common.state.ByteStr
 import com.decentralchain.common.utils.EitherExt2.*
 import com.decentralchain.crypto
 import com.decentralchain.crypto.DigestLength
+import com.decentralchain.crypto.bls.BlsKeyPair
 import com.decentralchain.db.WithDomain
+import com.decentralchain.history.Domain
 import com.decentralchain.db.WithState.AddrWithBalance
 import com.decentralchain.features.BlockchainFeatures
+import com.decentralchain.history.defaultSigner
 import com.decentralchain.lagonaki.mocks.TestBlock
 import com.decentralchain.lagonaki.mocks.TestBlock.BlockWithSigner
 import com.decentralchain.mining.MiningConstraint
 import com.decentralchain.settings.FunctionalitySettings
 import com.decentralchain.state.diffs.BlockDiffer.Result
-import com.decentralchain.state.{Blockchain, SnapshotBlockchain, StateSnapshot, TxStateSnapshotHashBuilder}
+import com.decentralchain.state.{
+  BlockRewardCalculator,
+  Blockchain,
+  GeneratorIndex,
+  Height,
+  SnapshotBlockchain,
+  StateSnapshot,
+  TxStateSnapshotHashBuilder
+}
 import com.decentralchain.test.*
-import com.decentralchain.test.DomainPresets.{RideV4, TransactionStateSnapshot, DCCSettingsOps}
+import com.decentralchain.test.DomainPresets.{DeterministicFinality, RideV4, TransactionStateSnapshot, DCCSettingsOps}
 import com.decentralchain.test.node.*
+import com.decentralchain.transaction.Asset.Dcc
 import com.decentralchain.transaction.TxValidationError.InvalidStateHash
 import com.decentralchain.transaction.{TxHelpers, TxVersion}
 
@@ -335,6 +347,83 @@ class BlockDifferTest extends FreeSpec with WithDomain {
         }
       }
 
+      // ECO-2461. Same setup as above: period boundaries are 5, 7, 9, ...; enforcement starts at 7.
+      "committedGeneratorsHash is mandatory at period boundaries from the enforcement height" in {
+        val settings = TransactionStateSnapshot
+          .configure(_.copy(generationPeriodLength = 2, enforceCommittedGeneratorsHashFromHeight = 7))
+          .setFeaturesHeight(BlockchainFeatures.DeterministicFinality -> 3)
+        val correct = Some(ByteStr(crypto.fastHash(Array.emptyByteArray)))
+        val wrong   = Some(ByteStr.fill(DigestLength)(9))
+
+        withDomain(settings) { d =>
+          def diff(hash: Option[ByteStr]) = {
+            val candidate = d.createBlock(Block.ProtoBlockVersion, Nil)
+            val block     = candidate.copy(header = candidate.header.copy(committedGeneratorsHash = hash))
+            BlockDiffer.fromBlock(
+              d.blockchain,
+              Some(d.lastBlock),
+              block,
+              None,
+              MiningConstraint.Unlimited,
+              block.header.generationSignature,
+              verify = false
+            )
+          }
+          // appends through the normal path, signed with the given hash
+          def append(hash: Option[ByteStr]): Unit = {
+            val b = d.createBlock(Block.ProtoBlockVersion, Nil)
+            d.appendBlock(
+              Block
+                .buildAndSign(
+                  b.header.version,
+                  b.header.timestamp,
+                  b.header.reference,
+                  b.header.baseTarget,
+                  b.header.generationSignature,
+                  b.transactionData,
+                  defaultSigner,
+                  b.header.featureVotes,
+                  b.header.rewardVote,
+                  b.header.stateHash,
+                  b.header.challengedHeader,
+                  b.header.finalizationVoting,
+                  hash
+                )
+                .explicitGet()
+            )
+          }
+
+          while (d.blockchain.height < 4) d.appendBlock()
+          // height 5, boundary below the enforcement height: absent and present are accepted, wrong is not
+          diff(None) should beRight
+          diff(correct) should beRight
+          diff(wrong) should produce("committedGeneratorsHash mismatch")
+          append(None)
+
+          // height 6, not a boundary
+          diff(None) should beRight
+          append(None)
+
+          // height 7, boundary at the enforcement height
+          diff(None) should produce("committedGeneratorsHash mismatch at height 7")
+          diff(wrong) should produce("committedGeneratorsHash mismatch")
+          diff(correct) should beRight
+          d.appendBlockE(d.createBlock(Block.ProtoBlockVersion, Nil)) should produce("committedGeneratorsHash mismatch at height 7")
+          d.blockchain.height shouldBe 6
+          append(correct)
+
+          // height 8, not a boundary, above the enforcement height
+          diff(None) should beRight
+          diff(correct) should produce("committedGeneratorsHash mismatch")
+          append(None)
+
+          // height 9, boundary above the enforcement height
+          diff(None) should produce("committedGeneratorsHash mismatch at height 9")
+          append(correct)
+          d.blockchain.height shouldBe 9
+        }
+      }
+
       // Regression guard, found via a live fresh-genesis P2P replay of the real testnet chain
       // diverging at the block immediately after its first-ever CommitToGenerationTransaction
       // commitments (canonical height 1799): a CommitToGenerationTransaction's fee must NOT
@@ -565,6 +654,103 @@ class BlockDifferTest extends FreeSpec with WithDomain {
       doubleFeaturesPeriodsAfterHeight = Int.MaxValue
     )
     assertNgDiffState(blocks.init, blocks.last, fs)(assertion)
+  }
+
+  "rewards of a miner that is also the DAO or buyback address" - {
+    val miner = defaultSigner.toAddress
+    val other = TxHelpers.address(1001)
+
+    Seq("DAO" -> (miner, other), "buyback" -> (other, miner), "DAO and buyback" -> (miner, miner)).foreach { case (role, (dao, buyback)) =>
+      s"are added, with the same state hash on the miner and appender paths: $role" in {
+        val settings = TransactionStateSnapshot.configure(_.copy(daoAddress = Some(dao.toString), xtnBuybackAddress = Some(buyback.toString)))
+        withDomain(settings, Seq(AddrWithBalance(miner))) { d =>
+          d.appendBlock()
+          val tip      = d.appendKeyBlock().id()
+          val before   = d.balance(miner)
+          val snapshot = BlockDiffer.createInitialBlockSnapshot(d.blockchainUpdater, tip, miner).explicitGet()
+          val hash     =
+            TxStateSnapshotHashBuilder.createHashFromSnapshot(snapshot, None).createHash(d.blockchainUpdater.lastStateHash(Some(tip)))
+          val block = d.createBlock(Block.ProtoBlockVersion, Nil, ref = Some(tip), stateHash = Some(Some(hash)))
+
+          d.appendBlockE(block) should beRight
+
+          val reward   = d.blockchain.settings.rewardsSettings.initial
+          val expected = reward - reward / 3 * Seq(dao, buyback).count(_ != miner)
+          d.balance(miner) - before shouldBe expected
+          snapshot.balances((miner, Dcc)) shouldBe d.balance(miner)
+        }
+      }
+    }
+  }
+
+  "initial block snapshot of the miner and the appender" - {
+    def assertSameInitialSnapshot(d: Domain, ref: ByteStr, generator: KeyPair): StateSnapshot = {
+      val view     = d.blockchainUpdater.referencedBlockchain(ref)
+      val snapshot = BlockDiffer.createInitialBlockSnapshot(d.blockchainUpdater, ref, generator.toAddress).explicitGet()
+      val hash     = TxStateSnapshotHashBuilder.createHashFromSnapshot(snapshot, None).createHash(view.lastStateHash(Some(ref)))
+      val block    = d.createBlock(Block.ProtoBlockVersion, Nil, ref = Some(ref), generator = generator, stateHash = Some(Some(hash)))
+      val result   = BlockDiffer
+        .fromBlock(view, d.blockchainUpdater.referencedBlock(ref), block, None, MiningConstraint.Unlimited, block.header.generationSignature)
+        .explicitGet()
+
+      result.snapshot shouldBe snapshot
+      result.computedStateHash shouldBe hash
+      snapshot
+    }
+
+    "is the same with DAO and buyback addresses set and a penalised miner" in {
+      val offender  = TxHelpers.signer(77)
+      val committer = TxHelpers.signer(78)
+      val sender    = TxHelpers.signer(1)
+      withDomain(
+        DeterministicFinality.configure(_.copy(generationPeriodLength = 2)),
+        Seq(offender, committer, sender).map(kp => AddrWithBalance(kp.toAddress, 1000000.dcc))
+      ) { d =>
+        d.appendBlock(TxHelpers.commitToGeneration(Height(3), offender), TxHelpers.commitToGeneration(Height(3), committer))
+        d.appendBlock(d.createBlock(Block.PlainBlockVersion, Nil, generator = committer))
+        d.appendBlock(d.createBlock(Block.PlainBlockVersion, Nil, generator = committer))
+
+        val finalized  = Height(d.blockchain.height - 2)
+        val canonical  = d.blockchain.blockHeader(finalized.toInt).get.id()
+        val other      = ByteStr(canonical.arr.updated(0, (canonical.arr(0) ^ 0xff).toByte))
+        val conflict   = BlockEndorsement.signed(BlsKeyPair(offender.privateKey), GeneratorIndex(0), other, finalized, d.liquidState.get.base.id())
+        val microblock = d.createMicroBlock(
+          signer = Some(committer),
+          finalizationVoting = Some(FinalizationVoting(Seq.empty, finalized, None, Seq(conflict)))
+        )(TxHelpers.transfer(sender, TxHelpers.address(2), 1.dcc))
+        val tip = d.blockchainUpdater.processMicroBlock(microblock, None).explicitGet()
+
+        val before   = d.balance(offender.toAddress)
+        val snapshot = assertSameInitialSnapshot(d, tip, offender)
+
+        val dao     = d.settings.blockchainSettings.functionalitySettings.daoAddressParsed.explicitGet().get
+        val buyback = d.settings.blockchainSettings.functionalitySettings.xtnBuybackAddressParsed.explicitGet().get
+        val reward  = d.blockchain.settings.rewardsSettings.initial
+        snapshot.balances((dao, Dcc)) shouldBe d.balance(dao) + reward / 3
+        snapshot.balances((buyback, Dcc)) shouldBe d.balance(buyback) + reward / 3
+        // The penalty is netted against the reward and the carried fee
+        snapshot.balances((offender.toAddress, Dcc)) should be < before
+      }
+    }
+
+    "uses the reward of the new block's height for a competitor of the liquid block" in
+      withDomain(
+        DeterministicFinality.setFeaturesHeight(BlockchainFeatures.AdjustedBlockRewardDistribution -> 4),
+        Seq(AddrWithBalance(defaultSigner.toAddress))
+      ) { d =>
+        d.appendBlock()
+        d.appendBlock()
+        d.blockchain.height shouldBe 3
+        // The next block (height 4) has the adjusted reward, a competitor of the liquid block (height 3) does not
+        d.blockchainUpdater.computeNextReward shouldBe Some(BlockRewardCalculator.AdjustedFullReward)
+
+        val ref      = d.liquidState.get.base.header.reference
+        val miner    = TxHelpers.signer(5)
+        val snapshot = assertSameInitialSnapshot(d, ref, miner)
+
+        val reward = d.blockchain.settings.rewardsSettings.initial
+        snapshot.balances((miner.toAddress, Dcc)) shouldBe reward - reward / 3 * 2
+      }
   }
 
   private def getTwoMinersBlockChain(from: KeyPair, to: KeyPair, numPayments: Int): Seq[BlockWithSigner] = {

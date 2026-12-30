@@ -9,7 +9,15 @@ import com.decentralchain.common.state.ByteStr
   * change consensus parameters.
   */
 object KnownChainParameters {
-  final case class Pinned(name: String, hotStuffEquivocationPenaltyHeight: Int, finalityHardeningHeight: Int)
+  final case class Pinned(
+      name: String,
+      hotStuffEquivocationPenaltyHeight: Int,
+      finalityHardeningHeight: Int,
+      // No height is scheduled on any chain yet.
+      hotStuffCrossPeriodEvidenceHeight: Int = Int.MaxValue,
+      // None = not pinned, the node config decides.
+      enforceCommittedGeneratorsHashFromHeight: Option[Int] = Some(Int.MaxValue)
+  )
 
   val DccTestnetRelaunchGenesis: ByteStr =
     ByteStr.decodeBase58("5be1Fs9oqWGnUt1vVpBDXaJNN583tqic72hFwY9mmMf56n5WevrmwqMzdLSRVdEu7DWGhuQkVL1zhYBn4iuz9DX4").get
@@ -23,8 +31,14 @@ object KnownChainParameters {
   val byGenesisSignature: Map[ByteStr, Pinned] = Map(
     // Stagenet (genesis 2026-12-02) and mainnet pin the genesis-height values explicitly: both enforce from genesis,
     // which equals the code defaults, so a stale or partial config can no longer silently change them.
-    DccStagenetGenesis        -> Pinned("DCC stagenet (genesis 2026-12-02)", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
-    DccMainnetGenesis         -> Pinned("DCC mainnet", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
+    DccStagenetGenesis -> Pinned("DCC stagenet (genesis 2026-12-02)", hotStuffEquivocationPenaltyHeight = 0, finalityHardeningHeight = 0),
+    // The mainnet committed-generators-hash height is not chosen yet; the mainnet node config will set it (ECO-2461).
+    DccMainnetGenesis -> Pinned(
+      "DCC mainnet",
+      hotStuffEquivocationPenaltyHeight = 0,
+      finalityHardeningHeight = 0,
+      enforceCommittedGeneratorsHashFromHeight = None
+    ),
     DccTestnetRelaunchGenesis -> Pinned(
       "DCC testnet (genesis 2026-09-04)",
       hotStuffEquivocationPenaltyHeight = 60000,
@@ -53,7 +67,30 @@ object KnownChainParameters {
             p.finalityHardeningHeight,
             p.name
           )
-        } yield fs.copy(hotStuffEquivocationPenaltyHeight = penalty, finalityHardeningHeight = hardening)
+          crossPeriod <- pin(
+            "hot-stuff-cross-period-evidence-height",
+            fs.hotStuffCrossPeriodEvidenceHeight,
+            Defaults.hotStuffCrossPeriodEvidenceHeight,
+            p.hotStuffCrossPeriodEvidenceHeight,
+            p.name
+          )
+          committedHash <- p.enforceCommittedGeneratorsHashFromHeight.fold[Either[String, Int]](
+            Right(fs.enforceCommittedGeneratorsHashFromHeight)
+          )(
+            pin(
+              "enforce-committed-generators-hash-from-height",
+              fs.enforceCommittedGeneratorsHashFromHeight,
+              Defaults.enforceCommittedGeneratorsHashFromHeight,
+              _,
+              p.name
+            )
+          )
+        } yield fs.copy(
+          hotStuffEquivocationPenaltyHeight = penalty,
+          finalityHardeningHeight = hardening,
+          hotStuffCrossPeriodEvidenceHeight = crossPeriod,
+          enforceCommittedGeneratorsHashFromHeight = committedHash
+        )
     }
 
   private def pin(key: String, configured: Int, default: Int, pinned: Int, chain: String): Either[String, Int] =

@@ -8,6 +8,7 @@ import com.decentralchain.account.{Address, PublicKey}
 import com.decentralchain.block.{Block, BlockEndorsement, BlockSnapshot, FinalizationVoting}
 import com.decentralchain.common.state.ByteStr
 import com.decentralchain.consensus.PoSSelector
+import com.decentralchain.consensus.hotstuff.HotStuffEquivocationProof
 import com.decentralchain.crypto.bls.BlsPublicKey
 import com.decentralchain.lang.ValidationError
 import com.decentralchain.metrics.*
@@ -17,6 +18,7 @@ import io.decentralchain.protobuf.PBSnapshots
 import com.decentralchain.state
 import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult
 import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult.Applied
+import com.decentralchain.state.diffs.BlockDiffer
 import com.decentralchain.transaction.*
 import com.decentralchain.transaction.TxValidationError.{BlockAppendError, BlockFromFuture, GenericError}
 import com.decentralchain.utils.Time
@@ -33,11 +35,13 @@ package object appender {
     Height(813207) -> ByteStr.decodeBase58("5uZoDnRKeWZV9Thu2nvJVZ5dBvPB7k2gvpzFD618FMXCbBVBMN2rRyvKBZBhAGnGdgeh2LXEeSr9bJqruJxngsE7").get
   )
 
-  private def responseToSnapshot(block: Block, height: Height)(s: BlockSnapshotResponse): BlockSnapshot =
-    BlockSnapshot(
-      block.id(),
-      block.transactionData.zip(s.snapshots).map { case (tx, pbs) => PBSnapshots.fromProtobuf(pbs, tx.id(), height) }
-    )
+  private def responseToSnapshot(block: Block, height: Height)(s: BlockSnapshotResponse): Either[ValidationError, BlockSnapshot] =
+    BlockDiffer.checkSnapshotCount(block.transactionData.size, s.snapshots.size).map { _ =>
+      BlockSnapshot(
+        block.id(),
+        block.transactionData.zip(s.snapshots).map { case (tx, pbs) => PBSnapshots.fromProtobuf(pbs, tx.id(), height) }
+      )
+    }
 
   /** @return generatorBalances before newBlock
     */
@@ -115,14 +119,15 @@ package object appender {
       (hitSource, balances) <-
         if (verify) validateBlock(blockchain, pos, time, data.generatorSet)(block, data.parentHeight)
         else pos.validateGenerationSignature(block).map(_ -> Seq.empty)
-      applyResult <-
+      blockSnapshot <- snapshot.traverse(responseToSnapshot(block, Height(blockchain.height + 1)))
+      applyResult   <-
         metrics.appendBlock
           .measureSuccessful(
             blockchainUpdater
               .processBlock(
                 block,
                 hitSource,
-                snapshot.map(responseToSnapshot(block, Height(blockchain.height + 1))),
+                blockSnapshot,
                 balances,
                 challengedHitSource = None,
                 verify,
@@ -215,13 +220,15 @@ package object appender {
         if (verify) validateBlock(blockchain, pos, time, data.generatorSet)(block, data.parentHeight)
         else pos.validateGenerationSignature(block).map(_ -> Seq.empty)
 
+      blockSnapshot <- snapshot.traverse(responseToSnapshot(block, Height(blockchain.height + 1)))
+
       applyResult <-
         metrics.appendBlock
           .measureSuccessful(
             blockchainUpdater.processBlock(
               block,
               hitSource,
-              snapshot.map(responseToSnapshot(block, Height(blockchain.height + 1))),
+              blockSnapshot,
               balances,
               Some(challengedHitSource),
               verify,
@@ -321,14 +328,14 @@ package object appender {
 
   private def validateConflictingEndorsement(
       blockchain: Blockchain,
-      finalizationVoting: FinalizationVoting,
       commitedGenerators: IndexedSeq[(Address, BlsPublicKey)],
       conflictingGenerators: Set[GeneratorIndex],
       validEndorsements: Set[Address],
       minerAddress: Address,
       generatorsWithEnoughBalance: Set[GeneratorIndex],
       validFinalizedHeight: Height,
-      allowLegacyDst: Boolean
+      allowLegacyDst: Boolean,
+      liquidConflicts: Set[GeneratorIndex]
   )(
       conflictingEndorsement: BlockEndorsement
   ): Either[String, Unit] = for {
@@ -341,7 +348,7 @@ package object appender {
     }
     _ <- Either.raiseUnless(
       generatorsWithEnoughBalance.contains(conflictingEndorsement.endorserIndex) ||
-        finalizationVoting.conflict.exists(_.endorserIndex == conflictingEndorsement.endorserIndex) // Allow in NG
+        liquidConflicts.contains(conflictingEndorsement.endorserIndex) // Already accepted, and so left out of the generator set
     ) {
       s"Conflicting endorsement sender $address has insufficient balance"
     }
@@ -367,8 +374,7 @@ package object appender {
     */
   private def validateHotStuffEquivocationProofs(
       fv: FinalizationVoting,
-      blockGenerationPeriodIndex: Int,
-      commitedGenerators: IndexedSeq[(Address, BlsPublicKey)],
+      resolve: HotStuffEquivocationProof => Either[String, (index: GeneratorIndex, blsPublicKey: BlsPublicKey)],
       knownConflictGenerators: Set[GeneratorIndex],
       enforceDisjointFromValid: Boolean,
       allowLegacyDst: Boolean
@@ -376,34 +382,38 @@ package object appender {
     if (fv.hotstuffConflicts.isEmpty) Right(())
     else
       for {
-        voters = fv.hotstuffConflicts.map(_.voterIndex)
+        resolved <- fv.hotstuffConflicts.toList.traverse(proof => proof.consistent.flatMap(_ => resolve(proof)).map(proof -> _))
+        // Positions in the block's own committee: a previous-period proof and a current one can name the same generator.
+        voters = resolved.map(_._2.index.toInt)
         _ <- Either.raiseWhen(voters.toSet.size != voters.length)("Duplicate equivocation-proof voter indexes")
         conflictIdxs = fv.conflict.map(_.endorserIndex.toInt).toSet
         validIdxs    = fv.valid.map(_.toInt).toSet
-        _ <- fv.hotstuffConflicts.toList.traverse { proof =>
+        _ <- resolved.traverse { case (proof, offender) =>
+          val index = offender.index.toInt
           for {
-            _ <- proof.consistent
-            _ <- Either.raiseUnless(proof.committeeEpoch == blockGenerationPeriodIndex)(
-              s"Equivocation proof epoch ${proof.committeeEpoch} does not match block generation period $blockGenerationPeriodIndex"
+            _ <- Either.raiseWhen(knownConflictGenerators.contains(offender.index))(
+              s"Voter $index is already excluded as a conflict generator"
             )
-            _ <- Either.raiseUnless(proof.voterIndex >= 0 && proof.voterIndex < commitedGenerators.length)(
-              s"Equivocation proof voter index ${proof.voterIndex} outside committee (size ${commitedGenerators.length})"
+            _ <- Either.raiseWhen(conflictIdxs.contains(index))(
+              s"Voter $index already carries a conflicting endorsement in this voting"
             )
-            _ <- Either.raiseWhen(knownConflictGenerators.contains(GeneratorIndex(proof.voterIndex)))(
-              s"Voter ${proof.voterIndex} is already excluded as a conflict generator"
+            _ <- Either.raiseWhen(enforceDisjointFromValid && validIdxs.contains(index))(
+              s"Voter $index carries both a valid endorsement and an equivocation proof in this voting"
             )
-            _ <- Either.raiseWhen(conflictIdxs.contains(proof.voterIndex))(
-              s"Voter ${proof.voterIndex} already carries a conflicting endorsement in this voting"
-            )
-            _ <- Either.raiseWhen(enforceDisjointFromValid && validIdxs.contains(proof.voterIndex))(
-              s"Voter ${proof.voterIndex} carries both a valid endorsement and an equivocation proof in this voting"
-            )
-            _ <- proof.signaturesValid(i => commitedGenerators.lift(i).map(_._2), allowLegacyDst)
+            _ <- proof.signaturesValid(_ => Some(offender.blsPublicKey), allowLegacyDst)
           } yield ()
         }
       } yield ()
 
-  def validateFinalizationVoting(block: Block, blockchain: Blockchain, generatorSet: GeneratorSet): Either[ValidationError, GeneratorSet] =
+  /** @param liquidConflicts
+    *   conflicting endorsers the liquid block carried before the microblock being validated; empty for a whole block
+    */
+  def validateFinalizationVoting(
+      block: Block,
+      blockchain: Blockchain,
+      generatorSet: GeneratorSet,
+      liquidConflicts: Set[GeneratorIndex] = Set.empty
+  ): Either[ValidationError, GeneratorSet] =
     block.header.finalizationVoting
       .fold(Right(generatorSet)) { fv =>
         for {
@@ -444,20 +454,19 @@ package object appender {
             .traverse(
               validateConflictingEndorsement(
                 blockchain,
-                fv,
                 allCommittedGenerators,
                 knownConflictGenerators,
                 validEndorserAddresses,
                 block.header.generator.toAddress,
                 generatorsWithEnoughBalance,
                 fv.finalizedHeight,
-                legacyDstAllowed
+                legacyDstAllowed,
+                liquidConflicts
               )
             )
           _ <- validateHotStuffEquivocationProofs(
             fv,
-            blockGenerationPeriod.index,
-            allCommittedGenerators,
+            HotStuffCrossPeriod.resolve(blockchain, blockGenerationPeriod, blockHeight, _),
             knownConflictGenerators,
             enforceDisjointFromValid = blockHeight.toInt >= blockchain.settings.functionalitySettings.finalityHardeningHeight,
             allowLegacyDst = legacyDstAllowed
@@ -466,7 +475,7 @@ package object appender {
           // in GeneratorIndex.apply, which throws on negative input. That's sound here because
           // PBHotStuffEquivocationProofs.vanilla already rejects any wire proof with voterIndex < 0 at decode
           // time, before it can ever reach this validation -- see PBHotStuffEquivocationProofs.vanilla.
-          conflictingEndorsers     = fv.allConflictGeneratorIndexes.toSet
+          conflictingEndorsers     = ConflictIndexMapping.conflictIndexes(blockchain, blockGenerationPeriod, fv).toSet
           nonConflictingGenerators = generatorSet.filterNot(x => conflictingEndorsers.contains(x.index))
           _ <- fv.aggregatedEndorsement match {
             case None => Either.raiseWhen(validEndorsers.nonEmpty)("No endorsements are included, but aggregated endorsement signature is non-empty")

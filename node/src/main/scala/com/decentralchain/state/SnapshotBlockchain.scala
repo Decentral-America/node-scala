@@ -309,7 +309,7 @@ case class SnapshotBlockchain(
         val extraConflictIndexes = for {
           (blockMeta, _) <- blockMeta.toSeq
           v              <- blockMeta.header.finalizationVoting.toSeq
-          idx            <- v.allConflictGeneratorIndexes
+          idx            <- ConflictIndexMapping.conflictIndexes(inner, currPeriod, v)
         } yield idx
 
         base.appendAll(Height(height), extraConflictIndexes*)

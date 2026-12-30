@@ -1,46 +1,29 @@
 package com.decentralchain.mining
 
+import com.decentralchain.account.KeyPair
 import com.decentralchain.block.{Block, BlockEndorsement, FinalizationVoting}
 import com.decentralchain.common.state.ByteStr
 import com.decentralchain.common.utils.EitherExt2.*
 import com.decentralchain.crypto.bls.BlsKeyPair
 import com.decentralchain.db.WithDomain
 import com.decentralchain.db.WithState.AddrWithBalance
+import com.decentralchain.history.{Domain, defaultSigner}
+import com.decentralchain.mining.MiningConstraint
 import com.decentralchain.state.diffs.BlockDiffer
-import com.decentralchain.state.{Blockchain, GeneratorIndex, Height, Portfolio, StateSnapshot, TxStateSnapshotHashBuilder}
-import com.decentralchain.account.Address
+import com.decentralchain.state.{GeneratorIndex, Height, StateSnapshot, TxStateSnapshotHashBuilder}
 import com.decentralchain.test.*
 import com.decentralchain.test.DomainPresets.*
+import com.decentralchain.transaction.Asset.Dcc
 import com.decentralchain.transaction.TxHelpers
 import com.decentralchain.transaction.CommitToGenerationTransaction
 import com.decentralchain.state.patch.{CancelAllLeases, CancelInvalidLeaseIn, CancelLeaseOverflow, CancelLeasesToDisabledAliases}
 
-/** Task 8b step 3. Drives the PENALTIES path of the key-block initial snapshot -- the one hash input
-  * the miner and the appender reach through two DIFFERENT `BlockDiffer.calculatePenalties`
-  * overloads:
+/** Task 8b step 3. Drives the PENALTIES path of the key-block initial snapshot. The miner and the appender used to look
+  * the previous block's voting up differently (by block id and by block object); since ECO-2463 both build the initial
+  * snapshot with one function, and these tests compare the two paths end to end on the same tip.
   *
-  *   - `BlockDiffer.scala:380`, `calculatePenalties(blockchain, prevBlockId: BlockId)`, used by the
-  *     MINER via `createInitialBlockSnapshot` (`:458`), which resolves the voting indirectly:
-  *     `heightOf(prevBlockId)` -> `blockHeader(height)` -> `header.finalizationVoting`.
-  *   - `BlockDiffer.scala:393`, `calculatePenalties(blockchain, prevBlock: Block)`, used by the
-  *     APPENDER via `fromBlockTraced` (`:218`), which reads `prevBlock.header.finalizationVoting`
-  *     directly off the in-memory forged Block object.
-  *
-  * Both then delegate to the shared `:406` overload. The two differ in their field-read ORDER and,
-  * more importantly, in the SOURCE of `voting`. If those two sources can ever disagree for the same
-  * tip, the miner's and appender's initial snapshots differ by a whole `DepositInDcclets` per
-  * divergent conflict entry, and the two state hashes diverge deterministically -- which is exactly
-  * the signature of the 2026-09-01 height-2640 stall.
-  *
-  * Every pre-existing test leaves `finalizationVoting` empty, so `calculatePenalties` folds over an
-  * empty `conflict` sequence and returns `Map.empty` on BOTH sides: the asymmetry is inert and
-  * unobservable. These tests make it observable.
-  *
-  * The two overloads are `private`, so they are reached reflectively. That is deliberate: driving
-  * them directly isolates THIS mechanism, instead of testing whether a synthetic conflict
-  * endorsement can satisfy the long chain of unrelated append-time guards
-  * (`validateFinalizationVoting`'s committed-generator, balance, and signature checks), which would
-  * test the scaffolding rather than the code under investigation.
+  * Most tests leave `finalizationVoting` empty, so no penalty is levied and a divergence would be unobservable. The
+  * conflict-carrying test below makes it observable.
   */
 class KeyBlockPenaltiesAsymmetryTest extends FreeSpec with WithDomain {
 
@@ -54,40 +37,28 @@ class KeyBlockPenaltiesAsymmetryTest extends FreeSpec with WithDomain {
   /** The committee member that actually generates, distinct from `endorserAccount`. */
   private val minerAccount = TxHelpers.signer(78)
 
-  private val differClass = Class.forName("com.decentralchain.state.diffs.BlockDiffer$")
-  private val differ      = differClass.getField("MODULE$").get(null)
+  private def assertSameInitialSnapshot(d: Domain, tip: ByteStr, miner: KeyPair): StateSnapshot = {
+    val view     = d.blockchainUpdater.referencedBlockchain(tip)
+    val snapshot = BlockDiffer.createInitialBlockSnapshot(d.blockchainUpdater, tip, miner.toAddress).explicitGet()
+    val hash     = TxStateSnapshotHashBuilder.createHashFromSnapshot(snapshot, None).createHash(view.lastStateHash(Some(tip)))
+    val block    = d.createBlock(Block.ProtoBlockVersion, Nil, ref = Some(tip), generator = miner, stateHash = Some(Some(hash)))
+    val result   = BlockDiffer
+      .fromBlock(view, d.blockchainUpdater.referencedBlock(tip), block, None, MiningConstraint.Unlimited, block.header.generationSignature)
+      .explicitGet()
 
-  private def penaltiesByBlockId(bc: Blockchain, id: ByteStr): Either[String, Map[Address, Portfolio]] = {
-    val m = differClass.getDeclaredMethods
-      .find(mm => mm.getName.contains("calculatePenalties") && mm.getParameterCount == 2 && mm.getParameterTypes()(1) == classOf[ByteStr])
-      .get
-    m.setAccessible(true)
-    m.invoke(differ, bc, id).asInstanceOf[Either[String, Map[Address, Portfolio]]]
+    result.snapshot shouldBe snapshot
+    result.computedStateHash shouldBe hash
+    snapshot
   }
 
-  private def penaltiesByBlock(bc: Blockchain, b: Block): Either[String, Map[Address, Portfolio]] = {
-    val m = differClass.getDeclaredMethods
-      .find(mm => mm.getName.contains("calculatePenalties") && mm.getParameterCount == 2 && mm.getParameterTypes()(1) == classOf[Block])
-      .get
-    m.setAccessible(true)
-    m.invoke(differ, bc, b).asInstanceOf[Either[String, Map[Address, Portfolio]]]
-  }
-
-  "the two calculatePenalties overloads agree" - {
+  "the miner and the appender levy the same penalties" - {
 
     "on a BASE key block tip with no voting (the inert baseline every existing test hits)" in
       withDomain(DeterministicFinality, AddrWithBalance.enoughBalances(richAccount)) { d =>
         d.appendBlock()
         d.appendBlock()
 
-        val baseId = d.liquidState.get.base.id()
-        val forged = d.liquidState.get.liquidBlockOf(baseId).get.block
-        val bc     = d.blockchainUpdater.referencedBlockchain(baseId)
-
-        val byId    = penaltiesByBlockId(bc, baseId)
-        val byBlock = penaltiesByBlock(bc, forged)
-
-        withClue(s"byId=$byId byBlock=$byBlock: ") { byId shouldBe byBlock }
+        assertSameInitialSnapshot(d, d.liquidState.get.base.id(), defaultSigner)
       }
 
     "on a MICROBLOCK tip with no voting" in
@@ -97,15 +68,7 @@ class KeyBlockPenaltiesAsymmetryTest extends FreeSpec with WithDomain {
         d.appendMicroBlock(TxHelpers.transfer(richAccount, TxHelpers.address(2), 1.dcc))
         val microTip = d.appendMicroBlock(TxHelpers.transfer(richAccount, TxHelpers.address(3), 1.dcc))
 
-        val forged = d.liquidState.get.liquidBlockOf(microTip).get.block
-        val bc     = d.blockchainUpdater.referencedBlockchain(microTip)
-
-        forged.id() shouldBe microTip
-
-        val byId    = penaltiesByBlockId(bc, microTip)
-        val byBlock = penaltiesByBlock(bc, forged)
-
-        withClue(s"byId=$byId byBlock=$byBlock: ") { byId shouldBe byBlock }
+        assertSameInitialSnapshot(d, microTip, defaultSigner)
       }
 
     /** The load-bearing case. A conflict endorsement is injected into the liquid period's voting so
@@ -193,38 +156,12 @@ class KeyBlockPenaltiesAsymmetryTest extends FreeSpec with WithDomain {
           forgedWithConflict.header.finalizationVoting.map(_.conflict.size) shouldBe Some(1)
         }
 
-        val bc = d.blockchainUpdater.referencedBlockchain(microTip)
-
-        // APPENDER overload: reads voting straight off the Block object -- sees the conflict.
-        val byBlock = penaltiesByBlock(bc, forgedWithConflict)
-
-        // MINER overload: must resolve heightOf(id) then blockHeader(height) to find the SAME
-        // voting. If that indirection cannot see this block's voting, penalties silently come back
-        // empty while the appender's do not -- a deterministic, systematic divergence.
-        val byId = penaltiesByBlockId(bc, microTip)
-
-        // Diagnose the preconditions each overload depends on, so a Right(Map()) on both sides
-        // cannot be mistaken for agreement when it really means "neither side saw the voting".
-        val hId     = bc.heightOf(microTip)
-        val hdrVote = hId.flatMap(h => bc.blockHeader(h)).flatMap(_.header.finalizationVoting)
-        info(s"forged.id()=${forgedWithConflict.id()} baseId=$baseId")
-        info(s"heightOf(forged.id()) [miner overload step 1] = $hId")
-        info(s"blockHeader(h).finalizationVoting [miner overload step 2] = $hdrVote")
-        info(s"forged.header.finalizationVoting [appender overload] = ${forgedWithConflict.header.finalizationVoting}")
-        info(s"generationPeriodOf = ${hId.flatMap(h => bc.generationPeriodOf(Height(h)))}")
-        info(s"committedGenerators(period) = ${hId.flatMap(h => bc.generationPeriodOf(Height(h))).map(p => bc.committedGenerators(p))}")
-        info(s"appender-side (by Block)   penalties: $byBlock")
-        info(s"miner-side    (by BlockId) penalties: $byId")
-
-        // NON-VACUITY: the whole point is that a real penalty was actually levied. Without this the
-        // comparison below would pass trivially on two empty maps, which is how this asymmetry has
-        // stayed invisible in every other test.
-        withClue(s"penalties must be non-empty for this comparison to mean anything, got $byBlock: ") {
-          byBlock.map(_.size) shouldBe Right(1)
-          byBlock.map(_.values.map(_.balance).sum) shouldBe Right(-CommitToGenerationTransaction.DepositInDcclets)
-        }
-
-        withClue(s"byId=$byId byBlock=$byBlock: ") { byId shouldBe byBlock }
+        // NON-VACUITY: a real penalty must be levied, or the comparison below passes on empty maps. The endorser gets
+        // no reward from a block `minerAccount` forges, so its only balance change is the forfeited deposit.
+        val endorser = endorserAccount.toAddress
+        val before   = d.balance(endorser)
+        val snapshot = assertSameInitialSnapshot(d, microTip, minerAccount)
+        snapshot.balances((endorser, Dcc)) shouldBe before - CommitToGenerationTransaction.DepositInDcclets
 
         // END-TO-END, on this same penalty-bearing state: the miner's forge-time hash must survive
         // the appender's real recompute. This is the incident's exact failure mode
@@ -249,20 +186,14 @@ class KeyBlockPenaltiesAsymmetryTest extends FreeSpec with WithDomain {
       }
   }
 
-  /** Side-finding from the step 1-2 round, now closed: the appender applies `leasePatchesSnapshot`
-    * (`BlockDiffer.scala:222`) while the miner's `createInitialBlockSnapshot` does not. The shape of
-    * that asymmetry is real, but it is provably INERT on every DCC chain, so it cannot be the cause
-    * of the height-2640 divergence:
+  /** Which lease patches can fire on a DCC chain: none.
     *
     *   - `CancelAllLeases`, `CancelLeaseOverflow` and `CancelInvalidLeaseIn` all extend
     *     `PatchAtHeight()` with an EMPTY chain-id/height map, so `isDefinedAt` is false everywhere.
     *   - `CancelLeasesToDisabledAliases` extends `PatchOnFeature(SynchronousCalls, Set.empty)`, and
     *     an empty `networks` set means "no network" (see the note on `PatchOnFeature`).
-    *
-    * If any patch ever gains a real activation entry, this test fails and the miner's path must be
-    * brought back into line with the appender's.
     */
-  "leasePatchesSnapshot is inert on this chain, so the miner/appender patch asymmetry cannot bite" in
+  "no lease patch is defined on this chain" in
     withDomain(DeterministicFinality, AddrWithBalance.enoughBalances(richAccount)) { d =>
       d.appendBlock()
       d.appendBlock()
@@ -284,7 +215,7 @@ class KeyBlockPenaltiesAsymmetryTest extends FreeSpec with WithDomain {
       d.appendMicroBlock(TxHelpers.transfer(richAccount, TxHelpers.address(2), 1.dcc))
       val microTip = d.appendMicroBlock(TxHelpers.transfer(richAccount, TxHelpers.address(3), 1.dcc))
 
-      val miner        = com.decentralchain.history.defaultSigner.toAddress
+      val miner        = defaultSigner.toAddress
       val prevHash     = d.blockchainUpdater.lastStateHash(Some(microTip))
       val initSnapshot = BlockDiffer.createInitialBlockSnapshot(d.blockchainUpdater, microTip, miner).explicitGet()
       val minerHash    =

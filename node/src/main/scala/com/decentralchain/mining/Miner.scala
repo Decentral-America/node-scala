@@ -353,7 +353,9 @@ class MinerImpl(
             // wedge, seen intermittently in node-it OneNodeFinalizationTestSuite since 2026-07-30.
             // Carry the votes only when both committees are identical (same members, same order).
             finalizationVoting = withHotStuffConflicts(
-              if (selfVotingCommitteeMatches(blockchain, Height(height), newBlockHeight)) selfVoting() else None
+              if (selfVotingCommitteeMatches(blockchain, Height(height), newBlockHeight))
+                Miner.withoutUnderfundedConflicts(selfVoting(), hasGeneratingBalance(blockchain, reference, newBlockHeight, blockTime))
+              else None
             ),
             committedGeneratorsHash = committedGeneratorsHash
           )
@@ -509,6 +511,18 @@ class MinerImpl(
     }
   }
 
+  // The round that collected the self-voting saw the balances of the tip's parent, this block is validated against the tip
+  private def hasGeneratingBalance(blockchain: Blockchain, reference: BlockId, newBlockHeight: Height, blockTime: Long)(
+      index: GeneratorIndex
+  ): Boolean =
+    blockchain
+      .generationPeriodOf(newBlockHeight)
+      .flatMap(blockchain.committedGenerators(_).lift(index.toInt))
+      .exists { case (address, _) =>
+        GeneratingBalanceProvider
+          .isGeneratingBalanceValid(blockchain, newBlockHeight.prev, blockTime, blockchain.generatingBalance(address, Some(reference)))
+      }
+
   // The self-target round's endorsedId is a brand new candidate every key block (unlike the
   // parent-target round, which stays live across an entire liquid period's worth of microblock
   // retries) -- this is the ONLY point anything ever collects for this specific candidate, so unlike
@@ -578,7 +592,12 @@ class MinerImpl(
           voting,
           period.index,
           idx => blockchainUpdater.conflictGenerators(period).upTo(forgeHeight).contains(GeneratorIndex(idx)),
-          () => Miner.clampFinalizedHeight(blockchainUpdater.finalizedHeight.getOrElse(GenesisBlockHeight), blockchainUpdater.height)
+          () => Miner.clampFinalizedHeight(blockchainUpdater.finalizedHeight.getOrElse(GenesisBlockHeight), blockchainUpdater.height),
+          proof =>
+            Option
+              .when(proof.committeeEpoch < period.index)(proof)
+              .flatMap(HotStuffCrossPeriod.resolve(blockchainUpdater, period, forgeHeight, _).toOption)
+              .map(_.index.toInt)
         )
     }
   }
@@ -798,10 +817,20 @@ object Miner {
       s"Account($address) is scripted and not allowed to forge blocks"
     )
 
+  /** Block validation refuses a conflicting endorsement from a generator without the generating balance, so a block
+    * must not carry one. Returns None when nothing is left to vote on.
+    */
+  private[mining] def withoutUnderfundedConflicts(
+      voting: Option[FinalizationVoting],
+      hasGeneratingBalance: GeneratorIndex => Boolean
+  ): Option[FinalizationVoting] =
+    voting.map(v => v.copy(conflict = v.conflict.filter(c => hasGeneratingBalance(c.endorserIndex)))).filter(_.nonEmpty)
+
   /** T5 rev.2: fold pending verified equivocation proofs into the key block's FinalizationVoting.
     * PRODUCTION-side gate only (spec §5): validation/union on receipt are unconditional elsewhere.
-    * Filters: epoch must equal the forge height's generation-period index (validation would reject
-    * anything else -- rule 3), voter not already excluded on-chain (validation rule 5), dedup by voter.
+    * Filters: epoch must equal the forge height's generation-period index, or `previousPeriodIndex` must place the
+    * previous-period offender in the current committee (validation would reject anything else -- rule 3), voter not
+    * already excluded on-chain (validation rule 5), dedup by voter. All voter checks use current-committee positions.
     * `fallbackFinalizedHeight` is evaluated only when synthesizing an FV from nothing.
     */
   private[mining] def foldHotStuffConflicts(
@@ -810,7 +839,8 @@ object Miner {
       voting: Option[FinalizationVoting],
       forgeHeightPeriodIndex: Int,
       alreadyExcluded: Int => Boolean,
-      fallbackFinalizedHeight: () => Height
+      fallbackFinalizedHeight: () => Height,
+      previousPeriodIndex: HotStuffEquivocationProof => Option[Int] = _ => None
   ): Option[FinalizationVoting] = {
     // No voterIndex-vs-committee-size bounds filter here (appender/package.scala:376-378, rule 4):
     // unnecessary today because the coordinator that ultimately appends this block re-validates
@@ -821,8 +851,11 @@ object Miner {
       if (!slashingEnabled) Seq.empty
       else
         pending
-          .filter(p => p.committeeEpoch == forgeHeightPeriodIndex && !alreadyExcluded(p.voterIndex))
-          .distinctBy(_.voterIndex)
+          .flatMap { p =>
+            val index = if (p.committeeEpoch == forgeHeightPeriodIndex) Some(p.voterIndex) else previousPeriodIndex(p)
+            index.filterNot(alreadyExcluded).map(p -> _)
+          }
+          .distinctBy(_._2)
     if (usable.isEmpty) voting
     else
       voting match {
@@ -836,10 +869,12 @@ object Miner {
           // Validation also rejects a proof for a voter that is a VALID endorser in the same voting
           // (from finality-hardening-height). Dropping it here unconditionally is always valid.
           val validVoters = fv.valid.map(_.toInt).toSet
-          val stillUsable = usable.filterNot(p => conflictingVoters.contains(p.voterIndex) || validVoters.contains(p.voterIndex))
+          val stillUsable = usable
+            .filterNot { case (_, index) => conflictingVoters.contains(index) || validVoters.contains(index) }
+            .map(_._1)
           if (stillUsable.isEmpty) voting
-          else Some(fv.copy(hotstuffConflicts = (fv.hotstuffConflicts ++ stillUsable).distinctBy(_.voterIndex)))
-        case None => Some(FinalizationVoting(Seq.empty, fallbackFinalizedHeight(), None, Seq.empty, usable))
+          else Some(fv.copy(hotstuffConflicts = (fv.hotstuffConflicts ++ stillUsable).distinct))
+        case None => Some(FinalizationVoting(Seq.empty, fallbackFinalizedHeight(), None, Seq.empty, usable.map(_._1)))
       }
   }
 

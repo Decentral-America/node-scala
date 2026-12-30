@@ -5,11 +5,19 @@ import com.decentralchain.common.state.ByteStr
 import com.decentralchain.db.WithState.AddrWithBalance
 import com.decentralchain.features.BlockchainFeatures
 import com.decentralchain.history.Domain
+import com.decentralchain.network.{ExtensionBlocks, InvalidBlockStorage, PeerDatabase}
+import com.decentralchain.settings.DCCSettings
+import com.decentralchain.state.appender.ExtensionAppender
 import com.decentralchain.state.{GeneratorIndex, Height}
 import com.decentralchain.test.DomainPresets
 import com.decentralchain.test.DomainPresets.DCCSettingsOps
 import com.decentralchain.test.NumericExt
 import com.decentralchain.transaction.TxHelpers
+import io.netty.channel.embedded.EmbeddedChannel
+import monix.execution.Scheduler.Implicits.global
+
+import java.net.{InetSocketAddress, SocketAddress}
+import scala.collection.mutable
 
 /** "Bug 2" closure (consensus investigation reference, section 9): a finalized height advanced by a
   * vote carried in a microblock that is later discarded must roll back, and the next key block must
@@ -64,13 +72,14 @@ class FinalizationRollbackSpec extends BaseFinalizationSpec {
   /** Appends blocks 2, 3, micro1 and (if `withMicro2`) micro2. Transaction timestamps are fixed so both arms of a comparison build
     * byte-identical transactions.
     */
-  private def buildLiquid(d: Domain, withMicro2: Boolean, ts: Long): Liquid = {
+  private def buildLiquid(d: Domain, withMicro2: Boolean, ts: Long, beforeBlock3: () => Unit = () => ()): Liquid = {
     val genesisId = d.blockchain.lastBlockId.value
 
     val commits = generators.zipWithIndex.map { case (g, i) => TxHelpers.commitToGeneration(Height(3), g, timestamp = ts + i) }
     val block2  = d.createBlock(Block.ProtoBlockVersion, commits, generator = generator2, strictTime = true)
     d.appender.appendBlockWithoutFallback(block2) should beRight
     val finalizedAfterBlock2 = d.blockchain.finalizedHeight
+    beforeBlock3()
 
     val block3 = d.createBlock(Block.ProtoBlockVersion, Nil, generator = generator2, strictTime = true)
     d.appender.appendBlockWithoutFallback(block3) should beRight
@@ -243,6 +252,123 @@ class FinalizationRollbackSpec extends BaseFinalizationSpec {
         val block4b = d.createBlock(Block.ProtoBlockVersion, Nil, generator = generator2, strictTime = true)
         d.appender.appendBlockWithoutFallback(block4b) should beRight
         d.blockchain.finalizedHeightAt(Height(3)) shouldBe Some(l.finalizedBeforeMicro2)
+      }
+  }
+
+  private val peerAddress = new InetSocketAddress("10.1.2.3", 6868)
+
+  private class RecordingPeerDatabase extends PeerDatabase {
+    export PeerDatabase.NoOp.{blacklistAndClose as _, suspend as _, *}
+
+    val suspended   = mutable.Buffer.empty[InetSocketAddress]
+    val blacklisted = mutable.Buffer.empty[String]
+
+    override def suspend(host: InetSocketAddress): Unit                                     = suspended += host
+    override def blacklistAndClose(channel: io.netty.channel.Channel, reason: String): Unit = blacklisted += reason
+  }
+
+  /** Mines `length` blocks on the current tip, then removes them again: a fork a peer could offer later. */
+  private def mineFork(d: Domain, length: Int): Seq[Block] = {
+    val forkPoint = d.blockchain.lastBlockId.value
+    val blocks    = Seq.fill(length) {
+      val block = d.createBlock(Block.ProtoBlockVersion, Nil, generator = generator1, strictTime = true)
+      d.appender.appendBlockWithoutFallback(block) should beRight
+      block
+    }
+    d.blockchainUpdater.removeAfter(forkPoint) should beRight
+    blocks
+  }
+
+  /** Offers `fork` through the peer sync path, declaring a score higher than the local one. */
+  private def offer(d: Domain, fork: Seq[Block]) = {
+    val peers   = new RecordingPeerDatabase
+    val channel = new EmbeddedChannel() {
+      override protected def remoteAddress0(): SocketAddress = peerAddress
+    }
+    d.testTime.setTimeIfGreater(fork.last.header.timestamp)
+    val result = ExtensionAppender(d.blockchainUpdater, d.utxPool, d.posSelector, d.testTime, InvalidBlockStorage.NoOp, peers, global)(
+      channel,
+      ExtensionBlocks(d.blockchain.score * 2, fork, Map.empty)
+    ).runSyncUnsafe()
+    (result, peers, channel)
+  }
+
+  /** Block 2 is finalized and recorded as such; `atGenesis` and `atBlock2` run when the chain tip is at that height. */
+  private def withFinalizedHeight2(atGenesis: Domain => Seq[Block] = _ => Nil, atBlock2: Domain => Seq[Block] = _ => Nil)(
+      test: (Domain, Seq[Block]) => Unit
+  ): Unit = withDomain(settings, initBalances) { d =>
+    var fork = atGenesis(d)
+    buildLiquid(d, withMicro2 = true, ts = TxHelpers.timestamp, beforeBlock3 = () => fork ++= atBlock2(d))
+    d.appender.appendBlockWithoutFallback(d.createBlock(Block.ProtoBlockVersion, Nil, generator = generator2, strictTime = true)) should beRight
+    d.blockchain.finalizedHeight shouldBe Some(Height(2))
+    test(d, fork)
+  }
+
+  "peer extension (ExtensionAppender)" - {
+    "is refused when its common block is below the finalized height: the tip is unchanged and the peer is suspended" in
+      withFinalizedHeight2(atGenesis = mineFork(_, 5)) { (d, fork) =>
+        val tip                      = d.blockchain.lastBlockId.value
+        val (result, peers, channel) = offer(d, fork)
+
+        result.left.value.toString should include("common block height 1, finalized height 2")
+        d.blockchain.height shouldBe 4
+        d.blockchain.lastBlockId.value shouldBe tip
+        peers.suspended shouldBe Seq(peerAddress)
+        peers.blacklisted shouldBe empty
+        channel.isOpen shouldBe false
+      }
+
+    "is accepted after an operator rolls back below the finalized height" in
+      withFinalizedHeight2(atGenesis = mineFork(_, 5)) { (d, fork) =>
+        offer(d, fork)._1 should beLeft
+
+        d.blockchainUpdater.removeAfter(fork.head.header.reference) should beRight
+        d.blockchain.height shouldBe 1
+
+        offer(d, fork)._1 should beRight
+        d.blockchain.lastBlockId.value shouldBe fork.last.id()
+      }
+
+    "is accepted when its common block is exactly at the finalized height" in
+      withFinalizedHeight2(atBlock2 = mineFork(_, 3)) { (d, fork) =>
+        val (result, peers, _) = offer(d, fork)
+
+        result should beRight
+        d.blockchain.height shouldBe 5
+        d.blockchain.lastBlockId.value shouldBe fork.last.id()
+        peers.suspended shouldBe empty
+        peers.blacklisted shouldBe empty
+      }
+
+    // With `max-rollback = 1` the recorded finalized height follows the tip without any vote, with or without feature 25.
+    def forkBelowRecordedHeight(functionality: DCCSettings)(check: (Domain, Seq[Block]) => Unit): Unit = {
+      val shortRollback = functionality.copy(synchronizationSettings = functionality.synchronizationSettings.copy(maxRollback = 1))
+      withDomain(shortRollback, initBalances) { d =>
+        val fork = mineFork(d, 5)
+        (1 to 3).foreach { _ =>
+          d.appender.appendBlockWithoutFallback(d.createBlock(Block.ProtoBlockVersion, Nil, generator = generator2, strictTime = true)) should beRight
+        }
+        d.blockchain.finalizedHeight.value.toInt should be > 1
+        check(d, fork)
+      }
+    }
+
+    def isAccepted(d: Domain, fork: Seq[Block]): Unit = {
+      offer(d, fork)._1 should beRight
+      d.blockchain.lastBlockId.value shouldBe fork.last.id()
+    }
+
+    val withoutFeature25 = DomainPresets.TransactionStateSnapshot.addFeatures(BlockchainFeatures.SmallerMinimalGeneratingBalance)
+
+    "behaves as before without feature 25" in forkBelowRecordedHeight(withoutFeature25)(isAccepted)
+
+    "behaves as before while the recorded finalized height is below the feature 25 activation height" in
+      forkBelowRecordedHeight(withoutFeature25.setFeaturesHeight(BlockchainFeatures.DeterministicFinality -> 100))(isAccepted)
+
+    "is refused below the recorded height once feature 25 is active there, with no vote behind that height" in
+      forkBelowRecordedHeight(withoutFeature25.addFeatures(BlockchainFeatures.DeterministicFinality)) { (d, fork) =>
+        offer(d, fork)._1.left.value.toString should include("finalized height")
+        d.blockchain.height shouldBe 4
       }
   }
 }

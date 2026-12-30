@@ -20,6 +20,7 @@ import java.nio.channels.ClosedChannelException
 import java.util.concurrent.{ConcurrentHashMap, ThreadLocalRandom}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 trait NetworkServer {
   def connect(remoteAddress: InetSocketAddress): Unit
@@ -31,6 +32,17 @@ object NetworkServer extends ScorexLogging {
   val MaxFrameLength: Int            = 100 * 1024 * 1024
   private val AverageHandshakePeriod = 1.second
   private val LengthFieldSize        = 4
+
+  /** Addresses that must not be dialed because a peer is already connected there. An inbound peer's remote port is ephemeral,
+    * so its declared listening address is excluded too, but only on the IP it is connected from: the declared address is
+    * unverified, and any other IP would let a peer stop this node from dialing somebody else.
+    */
+  private[network] def connectedAddresses(peers: Iterable[PeerInfo]): Set[InetSocketAddress] =
+    peers.flatMap { peer =>
+      peer.remoteAddress.cast[InetSocketAddress].toList.flatMap { remote =>
+        remote :: peer.declaredAddress.filter(_.getAddress == remote.getAddress).toList
+      }
+    }.toSet
 
   def apply(
       applicationName: String,
@@ -246,49 +258,51 @@ object NetworkServer extends ScorexLogging {
         (ThreadLocalRandom.current().nextInt(1000) - 500).millis // add some noise so that nodes don't attempt to connect to each other simultaneously
 
       workerGroup.schedule(delay) {
-        val hasConnections = !peerConnectionsMap.isEmpty
-        var candidateFound = false
-        if (outgoingChannels.size() < networkSettings.maxOutboundConnections) {
-          val all = peerInfo.values().iterator().asScala.flatMap(_.remoteAddress.cast[InetSocketAddress])
-          peerDatabase
-            .nextCandidate(excluded = excludedAddresses ++ all)
-            .foreach { candidate =>
-              candidateFound = true
-              doConnect(candidate)
-            }
-        }
-
-        // In-process replacement for peer-watchdog.yml's external SSH+docker-restart remedy
-        // (docs/superpowers/plans/2026-09-12-inprocess-peer-stall-detection.md). Fires only on a
-        // genuine, sustained stall (0 connections AND no candidate at all for `peerStallThreshold`
-        // consecutive ticks) -- clears suspension ONLY, never blacklist. A candidate existing but
-        // still mid-handshake is not a stall (candidateFound is derived from nextCandidate
-        // returning Some(...), not from a live connection), and this branch never fires on a node
-        // that simply has no candidates configured at all in a way that reads as an alarm --
-        // PeerStallDetector.tick only returns true once, on the tick where the threshold is newly
-        // crossed, so this log line/self-heal is inherently gated on genuine sustained exhaustion,
-        // not on every empty-candidate tick.
-        //
-        // clearSuspension() returning 0 (nothing to clear) is expected and harmless on a node
-        // deliberately configured with known-peers=[] + peers-exchange=no (e.g. the main node) --
-        // gate the WARN on "was anything actually cleared" so that legitimate quiet configuration
-        // doesn't produce a log line that reads as an alarm.
-        if (stallDetector.tick(hasConnections, candidateFound)) {
-          val cleared = peerDatabase.clearSuspension()
-          if (cleared > 0) {
-            log.warn(
-              s"Peer reconnection stalled: 0 connections and no candidate for ${networkSettings.peerStallThreshold} consecutive attempts. " +
-                s"Cleared $cleared suspended peer(s) (blacklist untouched) to allow retrying previously-suspended peers."
-            )
-          } else {
-            log.debug(
-              s"Peer reconnection stalled: 0 connections and no candidate for ${networkSettings.peerStallThreshold} consecutive attempts, " +
-                "but suspension cache was already empty -- nothing to clear (expected on a deliberately peerless configuration)."
-            )
+        // The next tick is scheduled in `finally`: an exception escaping the body would otherwise end outbound dialing for good.
+        try {
+          val hasConnections = !peerConnectionsMap.isEmpty
+          var candidateFound = false
+          if (outgoingChannels.size() < networkSettings.maxOutboundConnections) {
+            peerDatabase
+              .nextCandidate(excluded = excludedAddresses ++ connectedAddresses(peerInfo.values().asScala))
+              .foreach { candidate =>
+                candidateFound = true
+                doConnect(candidate)
+              }
           }
-        }
 
-        scheduleConnectTask()
+          // In-process replacement for peer-watchdog.yml's external SSH+docker-restart remedy
+          // (docs/superpowers/plans/2026-09-12-inprocess-peer-stall-detection.md). Fires only on a
+          // genuine, sustained stall (0 connections AND no candidate at all for `peerStallThreshold`
+          // consecutive ticks) -- clears suspension ONLY, never blacklist. A candidate existing but
+          // still mid-handshake is not a stall (candidateFound is derived from nextCandidate
+          // returning Some(...), not from a live connection), and this branch never fires on a node
+          // that simply has no candidates configured at all in a way that reads as an alarm --
+          // PeerStallDetector.tick only returns true once, on the tick where the threshold is newly
+          // crossed, so this log line/self-heal is inherently gated on genuine sustained exhaustion,
+          // not on every empty-candidate tick.
+          //
+          // clearSuspension() returning 0 (nothing to clear) is expected and harmless on a node
+          // deliberately configured with known-peers=[] + peers-exchange=no (e.g. the main node) --
+          // gate the WARN on "was anything actually cleared" so that legitimate quiet configuration
+          // doesn't produce a log line that reads as an alarm.
+          if (stallDetector.tick(hasConnections, candidateFound)) {
+            val cleared = peerDatabase.clearSuspension()
+            if (cleared > 0) {
+              log.warn(
+                s"Peer reconnection stalled: 0 connections and no candidate for ${networkSettings.peerStallThreshold} consecutive attempts. " +
+                  s"Cleared $cleared suspended peer(s) (blacklist untouched) to allow retrying previously-suspended peers."
+              )
+            } else {
+              log.debug(
+                s"Peer reconnection stalled: 0 connections and no candidate for ${networkSettings.peerStallThreshold} consecutive attempts, " +
+                  "but suspension cache was already empty -- nothing to clear (expected on a deliberately peerless configuration)."
+              )
+            }
+          }
+        } catch {
+          case NonFatal(e) => log.warn("Connect task failed, will try again", e)
+        } finally scheduleConnectTask()
       }
     }
 

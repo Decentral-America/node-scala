@@ -7,20 +7,24 @@ import com.decentralchain.db.WithDomain
 import com.decentralchain.db.WithState.AddrWithBalance
 import com.decentralchain.history.Domain
 import com.decentralchain.mining.MiningConstraint
-import com.decentralchain.network.{BlockSnapshotResponse, ExtensionBlocks, InvalidBlockStorage, PeerDatabase}
+import com.decentralchain.network.MicroBlockSynchronizer.MicroblockData
+import com.decentralchain.network.{BlockSnapshotResponse, ExtensionBlocks, InvalidBlockStorage, MicroBlockSnapshotResponse, PeerDatabase}
 import io.decentralchain.protobuf.PBSnapshots
 import com.decentralchain.settings.DCCSettings
 import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult.Applied
-import com.decentralchain.state.appender.{BlockAppender, ExtensionAppender}
+import com.decentralchain.state.appender.{BlockAppender, ExtensionAppender, MicroblockAppender}
 import com.decentralchain.state.diffs.BlockDiffer
 import com.decentralchain.test.*
 import com.decentralchain.test.DomainPresets.DCCSettingsOps
-import com.decentralchain.account.{AddressScheme, KeyPair}
+import com.decentralchain.account.{AddressScheme, Alias, KeyPair}
 import com.decentralchain.crypto.bls.{BlsKeyPair, BlsPublicKey}
 import com.decentralchain.TestValues
 import com.decentralchain.transaction.{CommitToGenerationTransaction, TxHelpers, TxVersion}
-import com.decentralchain.transaction.TxValidationError.InvalidStateHash
+import com.decentralchain.transaction.TxValidationError.{GenericError, InvalidStateHash, SnapshotCountMismatch}
 import io.netty.channel.embedded.EmbeddedChannel
+import io.netty.channel.group.DefaultChannelGroup
+import io.netty.util.concurrent.GlobalEventExecutor
+import monix.eval.Coeval
 import monix.execution.Scheduler
 import monix.execution.Scheduler.Implicits.global
 
@@ -634,6 +638,122 @@ class LightNodeTest extends PropSpec with WithDomain {
         .map(_._2) should contain(tx.endorserPublicKey)
     }
   }
+
+  property("ECO-2695. Rollback of an elided CreateAlias keeps the alias of its owner") {
+    val owner = TxHelpers.signer(1)
+    val other = TxHelpers.signer(2)
+    val alias = Alias.create("owned").explicitGet()
+
+    withDomain(settings.configure(_.copy(lightNodeBlockFieldsAbsenceInterval = 0)), AddrWithBalance.enoughBalances(owner, other)) { d =>
+      d.appendBlock(TxHelpers.createAlias("owned", owner))
+      d.appendBlock()
+      val rollbackTarget = d.lastBlockId
+
+      // A light node takes the status of a transaction from the served snapshot: here the second CreateAlias is elided
+      val takenAlias                = TxHelpers.createAlias("owned", other)
+      val elided                    = Seq(StateSnapshot.empty -> TxMeta.Status.Elided)
+      def block(stateHash: ByteStr) =
+        d.createBlock(Block.ProtoBlockVersion, Seq(takenAlias), strictTime = true, stateHash = Some(Some(stateHash)))
+      val probe     = block(invalidStateHash)
+      val stateHash = d.appendBlockE(probe, Some(BlockSnapshot(probe.id(), elided))) match {
+        case Left(InvalidStateHash(_, Some(computed))) => computed
+        case other                                     => fail(s"Expected InvalidStateHash, got $other")
+      }
+      val elidingBlock = block(stateHash)
+      d.appendBlockE(elidingBlock, Some(BlockSnapshot(elidingBlock.id(), elided))) should beRight
+      d.transactionsApi.transactionById(takenAlias.id()).map(_.status) shouldBe Some(TxMeta.Status.Elided)
+      // only persisted blocks go through RocksDBWriter.doRollback
+      d.appendKeyBlock()
+
+      d.rollbackTo(rollbackTarget)
+      d.blockchain.resolveAlias(alias) shouldBe Right(owner.toAddress)
+    }
+  }
+
+  property("ECO-2695. Light node rejects a forged challenge served together with a snapshot") {
+    val sender           = TxHelpers.signer(1)
+    val recipient        = TxHelpers.address(2)
+    val challengingMiner = TxHelpers.signer(3)
+
+    withDomain(
+      settings.configure(_.copy(lightNodeBlockFieldsAbsenceInterval = 0)),
+      AddrWithBalance.enoughBalances(challengingMiner, TxHelpers.defaultSigner, sender)
+    ) { d =>
+      val prevBlock = d.lastBlock
+      val txs       = Seq(TxHelpers.transfer(sender, recipient, amount = 1.dcc), TxHelpers.transfer(sender, recipient, amount = 2.dcc))
+      // the "challenged" block has a correct state hash, so there is nothing to challenge
+      val validBlock       = d.createBlock(Block.ProtoBlockVersion, txs, strictTime = true)
+      val challengingBlock = d.createChallengingBlock(challengingMiner, validBlock, strictTime = true)
+      val txSnapshots      = getTxSnapshots(d, challengingBlock)
+
+      appendBroadcast(d, challengingBlock, txSnapshots) shouldBe Left(GenericError("Invalid block challenge"))
+      d.lastBlock shouldBe prevBlock
+    }
+  }
+
+  property("ECO-2695. A snapshot list that does not match the transaction list fails the block") {
+    val sender    = TxHelpers.signer(1)
+    val recipient = TxHelpers.address(2)
+
+    withDomain(
+      settings.configure(_.copy(lightNodeBlockFieldsAbsenceInterval = 0)),
+      AddrWithBalance.enoughBalances(sender, TxHelpers.defaultSigner)
+    ) { d =>
+      val prevBlock   = d.lastBlock
+      val txs         = Seq(TxHelpers.transfer(sender, recipient, amount = 10.dcc), TxHelpers.transfer(sender, recipient, amount = 100.dcc))
+      val block       = d.createBlock(Block.ProtoBlockVersion, txs, strictTime = true)
+      val txSnapshots = getTxSnapshots(d, block)
+
+      Seq(txSnapshots.init, txSnapshots :+ txSnapshots.last).foreach { badSnapshots =>
+        withClue(s"${badSnapshots.size} snapshots: ") {
+          val expected = Left(SnapshotCountMismatch(txs.size, badSnapshots.size))
+          d.appendBlockE(block, Some(BlockSnapshot(block.id(), badSnapshots))) shouldBe expected
+          appendBroadcast(d, block, badSnapshots) shouldBe expected
+          d.lastBlock shouldBe prevBlock
+        }
+      }
+    }
+  }
+
+  property("ECO-2695. A microblock snapshot list that does not match the transaction list fails the microblock") {
+    val sender    = TxHelpers.signer(1)
+    val recipient = TxHelpers.address(2)
+
+    withDomain(settings, AddrWithBalance.enoughBalances(sender)) { d =>
+      d.appendBlock()
+      val liquidBlockId = d.lastBlockId
+      val txs           = Seq(TxHelpers.transfer(sender, recipient, amount = 10.dcc), TxHelpers.transfer(sender, recipient, amount = 100.dcc))
+      val micro         = d.createMicroBlock()(txs*)
+      val snapshots     = getMicroBlockTxSnapshots(d, micro)
+
+      Seq(snapshots.init, snapshots :+ snapshots.last).foreach { badSnapshots =>
+        withClue(s"${badSnapshots.size} snapshots: ") {
+          d.appendMicroBlockE(micro, Some(MicroBlockSnapshot(micro.totalResBlockSig, badSnapshots))) shouldBe
+            Left(SnapshotCountMismatch(txs.size, badSnapshots.size))
+
+          // the appender zips the peer's protobuf snapshots with the transactions before BlockDiffer sees them
+          val channel  = new EmbeddedChannel()
+          val response = MicroBlockSnapshotResponse(micro.totalResBlockSig, badSnapshots.map { case (s, m) => PBSnapshots.toProtobuf(s, m) })
+          MicroblockAppender(
+            d.blockchain,
+            d.utxPool,
+            new DefaultChannelGroup(GlobalEventExecutor.INSTANCE),
+            PeerDatabase.NoOp,
+            None,
+            BlockEndorser.Disabled,
+            Scheduler.global
+          )(channel, MicroblockData(None, micro, Coeval(Set.empty)), Some(channel -> response)).runSyncUnsafe()
+          d.lastBlockId shouldBe liquidBlockId
+        }
+      }
+    }
+  }
+
+  private def appendBroadcast(d: Domain, block: Block, snapshots: Seq[(StateSnapshot, TxMeta.Status)]) =
+    BlockAppender(d.blockchainUpdater, TestTime(block.header.timestamp), d.utxPool, d.posSelector, BlockEndorser.Disabled, Scheduler.global)(
+      block,
+      Some(BlockSnapshotResponse(block.id(), snapshots.map { case (s, m) => PBSnapshots.toProtobuf(s, m) }))
+    ).runSyncUnsafe()
 
   private def getMicroBlockTxSnapshots(d: Domain, micro: MicroBlock): Seq[(StateSnapshot, TxMeta.Status)] =
     BlockDiffer

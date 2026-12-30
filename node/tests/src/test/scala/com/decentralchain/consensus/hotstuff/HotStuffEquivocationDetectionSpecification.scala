@@ -134,6 +134,18 @@ class HotStuffEquivocationDetectionSpecification extends FlatSpec {
     coordinator.detectedEquivocations should be(empty)
   }
 
+  it should "keep an older proof that may still be included, whatever its old voter index says about exclusion" in {
+    val coordinator = newCoordinator(new RecordingEffects)
+
+    coordinator.onVote(signedVote(0, 5, prepare, 1, 0, kps(0)))
+    coordinator.onVote(signedVote(0, 5, prepare, 2, 0, kps(0)))
+    val proofEpoch = coordinator.detectedEquivocations.head.committeeEpoch
+
+    coordinator.pruneEquivocations(alreadyExcluded = _ => true, currentPeriodIndex = proofEpoch + 1, stillIncludable = _ => true)
+
+    coordinator.detectedEquivocations.size should be(1)
+  }
+
   it should "detect equivocation regardless of any slashing-enabled setting (detection is a coordinator behavior, no settings dependency)" in {
     // Constructed via newCoordinator above with no HotStuffSettings/slashingEnabled reference anywhere
     // -- detection is unconditional whenever HotStuff is enabled; the gate lives in the miner (Task 8).

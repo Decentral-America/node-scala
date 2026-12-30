@@ -39,6 +39,7 @@ import com.decentralchain.state.{
   EndorsementStorage,
   GeneratorIndex,
   Height,
+  HotStuffCrossPeriod,
   TxMeta
 }
 import com.decentralchain.transaction.TxValidationError.GenericError
@@ -575,7 +576,16 @@ class Application(val actorSystem: ActorSystem, val settings: DCCSettings, confi
                 idx =>
                   blockchainUpdater.currentGenerationPeriod
                     .exists(p => blockchainUpdater.conflictGenerators(p).upTo(Height(blockchainUpdater.height)).contains(GeneratorIndex(idx))),
-                blockchainUpdater.currentGenerationPeriod.fold(0)(_.index)
+                blockchainUpdater.currentGenerationPeriod.fold(0)(_.index),
+                // A previous-period proof stays while the next block may still carry it.
+                proof => {
+                  val next = Height(blockchainUpdater.height + 1)
+                  blockchainUpdater.generationPeriodOf(next).exists { period =>
+                    HotStuffCrossPeriod
+                      .resolve(blockchainUpdater, period, next, proof)
+                      .exists(o => !blockchainUpdater.conflictGenerators(period).upTo(next).contains(o.index))
+                  }
+                }
               )
               // Run `settledDepth` blocks behind the tip so every node has SETTLED s (final key-block id,
               // not a liquid tip that still differs across nodes) before it is proposed — else the
@@ -759,9 +769,12 @@ class Application(val actorSystem: ActorSystem, val settings: DCCSettings, confi
       timeoutSubject,
       scoreObserverScheduler
     )
+    // Peer snapshots are checked against the block state hash, which exists only once LightNode block fields are supported
+    val useSnapshots = Coeval(settings.enableLightMode && blockchainUpdater.supportsLightNodeBlockFields(blockchainUpdater.height + 1))
+
     val (microblockDataWithSnapshot, mbSyncCacheSizes) = MicroBlockSynchronizer(
       settings.synchronizationSettings.microBlockSynchronizer,
-      settings.enableLightMode,
+      useSnapshots,
       peerDatabase,
       lastBlockInfo.map(_.id),
       messageObserver.microblockInvs,
@@ -782,7 +795,7 @@ class Application(val actorSystem: ActorSystem, val settings: DCCSettings, confi
     val (newBlocksWithSnapshot, extLoaderState, _) = RxExtensionLoader(
       settings.synchronizationSettings.synchronizationTimeout,
       settings.synchronizationSettings.processedBlocksCacheTimeout,
-      settings.enableLightMode,
+      useSnapshots,
       settings.synchronizationSettings.blacklistOnScoreMismatch,
       Coeval(blockchainUpdater.lastBlockIds(settings.synchronizationSettings.maxRollback)),
       peerDatabase,
