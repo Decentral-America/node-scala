@@ -132,7 +132,7 @@ non-regressing on a real multi-node cluster (default `committeeEpoch = 0` throug
 `Application.scala`'s `committeeEpoch` provider only returns non-zero once a real generation-period
 rotation occurs) — it does **not** yet prove an actual cross-epoch *transition* live (no scenario in
 this run drove a real committed-generators rotation mid-test), and pre-dates the 2026-08-04 liveness
-fix, so it does not by itself cover the boundary-skew scenario that fix closes. **Still open:** (1) no
+fix, so it does not by itself cover the boundary-skew scenario that fix closes. **Item (1) below was closed on 2026-12-30 by ECO-2465, see §8.** **Still open then:** (1) no
 Docker evidence of an actual committee-epoch *transition* (two different committees, live rotation
 mid-cluster) exists yet — only unit/DST-level simulation (`DstCommitteeChangeScenarioSpecification`)
 plus the non-regression 4-node run above; a dedicated `node-it` rotation scenario is still future work,
@@ -226,8 +226,9 @@ laptop (see
    as a pure function of the target height (`HotStuffCoordinator.Enabled`'s `committeeEpochOf` parameter,
    `blockchain.generationPeriodOf(targetHeight).index` in `Application.scala`) at every vote-signing call
    site, plus an epoch-aware `HotStuffVotePool.onVote` dedup as defense-in-depth — see
-   `HotStuffCrossEpochLivenessSpecification`. All HotStuff-area tests green as of 2026-08-04. **One item
-   remains before this can be considered fully closed for mainnet:** no live multi-node Docker evidence
+   `HotStuffCrossEpochLivenessSpecification`. All HotStuff-area tests green as of 2026-08-04. **Update
+   2026-12-30 (ECO-2465): the live transition evidence named next now exists, see §8.** **One item
+   remained before this can be considered fully closed for mainnet:** no live multi-node Docker evidence
    of an actual committee-epoch transition exists yet (only unit/DST-level simulation) — needs a
    `node-it` scenario exercising a real generation-period rotation across a live cluster, validated on
    CI/testnet given local `node-it` Docker's documented memory/flakiness constraints on this laptop. (The
@@ -397,8 +398,11 @@ laptop (see
       audit is done. A live re-drill above the gate is still to be recorded.
 - [ ] **External third-party consensus audit sign-off** (this package) — required before mainnet
       `authoritative`, not yet engaged
-- [ ] Live multi-node Docker evidence of an actual committee-epoch (T10) transition — unit/DST-simulation
-      only so far
+- [x] Live multi-node Docker evidence of an actual committee-epoch (T10) transition — ECO-2465, 2026-12-30:
+      `FourNodeHotStuffAuthoritativeTestSuite` replaces the whole committee (two members out, the other two in,
+      10-block periods) and every node sees a HotStuff COMMIT in the first committee's period and then in the
+      second's. Local run (2 passed, 0 failed), not yet on CI. It does not cover boundary clock skew, or whether the
+      last heights of the old committee get a certificate (HS-L6 below).
 - [ ] Decision + re-audit if/when HotStuff `authoritative` is proposed for mainnet
 - [x] **BLS domain separation & bound PoP active on every network** — unconditional from genesis since
       2026-09-02 (was gated feature 30 `BlsCryptoV2`; deleted the same day the gate was removed, see §9
@@ -412,6 +416,24 @@ laptop (see
       per the audit's residual-risk section regardless of which way this is decided — if enforcing is
       chosen, that is a separate consensus change (rollback refusal below the floor) needing its own
       design review and audit, not a documentation fix.
+
+### Before `dcc.hotstuff.authoritative` on mainnet (ECO-2465, 2026-12-30)
+
+Re-proposal without a certificate (HS-L4) and pipelining (HS-L5) are **later improvements**. Neither has a safety
+effect while HotStuff is disabled on mainnet. Ids refer to `hotstuff-step5-findings-and-rework.md` §6.
+
+All of the following come first, on top of the unticked boxes above:
+
+1. The owner reverses the 2026-12-26 finality decision, and the mainnet refusal in `DCCSettings` is removed in a
+   reviewed change.
+2. F-1: an enforcing rollback refusal is designed, built and audited, or the flag is renamed and documented as
+   advisory.
+3. HS-L1 and HS-L2 are re-decided for an authoritative protocol, and HS-L6 is reproduced and fixed or rejected
+   with a reason.
+4. HS-L4 and HS-L5 are built, or the measured commit latency and recovery time without them are accepted in
+   writing.
+5. The committee size is bounded or load-tested against the 1024-signer wire cap (ECO-2464, ECO-2766).
+6. The multi-day soak and the external audit are signed off.
 
 ## 9. HISTORICAL NOTE (2026-09-02) — feature 30 (`BlsCryptoV2`) activation order requirement; feature 30 no longer exists
 
