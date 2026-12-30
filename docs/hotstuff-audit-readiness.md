@@ -401,7 +401,7 @@ laptop (see
 - [x] Live multi-node Docker evidence of an actual committee-epoch (T10) transition — ECO-2465, 2026-12-30:
       `FourNodeHotStuffAuthoritativeTestSuite` replaces the whole committee (two members out, the other two in,
       10-block periods) and every node sees a HotStuff COMMIT in the first committee's period and then in the
-      second's. Local run (2 passed, 0 failed), not yet on CI. It does not cover boundary clock skew, or whether the
+      second's. Passed locally and on CI (node-it run 52708998482). It does not cover boundary clock skew, or whether the
       last heights of the old committee get a certificate (HS-L6 below).
 - [ ] Decision + re-audit if/when HotStuff `authoritative` is proposed for mainnet
 - [x] **BLS domain separation & bound PoP active on every network** — unconditional from genesis since
