@@ -10,9 +10,10 @@ import com.decentralchain.mining.BlockChallenger
 import com.decentralchain.network.*
 import com.decentralchain.network.MicroBlockSynchronizer.MicroblockData
 import io.decentralchain.protobuf.PBSnapshots
+import com.decentralchain.state.diffs.BlockDiffer
 import com.decentralchain.state.{BlockEndorser, Blockchain, Height, NG}
 import com.decentralchain.transaction.BlockchainUpdater
-import com.decentralchain.transaction.TxValidationError.{InvalidSignature, InvalidStateHash}
+import com.decentralchain.transaction.TxValidationError.{InvalidSignature, InvalidStateHash, SnapshotCountMismatch}
 import com.decentralchain.utils.ScorexLogging
 import com.decentralchain.utx.UtxPool
 import io.netty.channel.Channel
@@ -68,14 +69,15 @@ object MicroblockAppender extends ScorexLogging {
     import md.microBlock
     val microblockTotalResBlockSig = microBlock.totalResBlockSig
     (for {
-      _ <- EitherT(Task.now(microBlock.signaturesValid()))
-      microBlockSnapshot = snapshot
-        .map { case (_, mbs) =>
-          microBlock.transactionData.zip(mbs.snapshots).map { case (tx, pbs) =>
+      _                  <- EitherT(Task.now(microBlock.signaturesValid()))
+      microBlockSnapshot <- EitherT.fromEither[Task](snapshot.traverse { case (_, mbs) =>
+        BlockDiffer.checkSnapshotCount(microBlock.transactionData.size, mbs.snapshots.size).map { _ =>
+          val txSnapshots = microBlock.transactionData.zip(mbs.snapshots).map { case (tx, pbs) =>
             PBSnapshots.fromProtobuf(pbs, tx.id(), Height(blockchainUpdater.height))
           }
+          MicroBlockSnapshot(microblockTotalResBlockSig, txSnapshots)
         }
-        .map(ss => MicroBlockSnapshot(microblockTotalResBlockSig, ss))
+      })
 
       blockId <- EitherT(apply(blockchainUpdater, utxStorage, blockEndorser, scheduler)(microBlock, microBlockSnapshot))
     } yield blockId).value.flatMap {
@@ -91,6 +93,11 @@ object MicroblockAppender extends ScorexLogging {
         Task {
           val idOpt = md.invOpt.map(_.totalBlockId)
           peerDatabase.blacklistAndClose(ch, s"Could not append microblock ${idOpt.getOrElse(s"(sig=$microblockTotalResBlockSig)")}: $is")
+        }
+      case Left(scm: SnapshotCountMismatch) =>
+        // The serving peer's fault: the microblock is neither declined nor challenged
+        Task {
+          peerDatabase.blacklistAndClose(snapshot.map(_._1).getOrElse(ch), s"Could not append microblock (sig=$microblockTotalResBlockSig): $scm")
         }
       case Left(ish: InvalidStateHash) =>
         val channelToBlacklist = snapshot.map(_._1).getOrElse(ch)

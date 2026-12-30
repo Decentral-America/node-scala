@@ -18,6 +18,7 @@ import io.decentralchain.protobuf.PBSnapshots
 import com.decentralchain.state
 import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult
 import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult.Applied
+import com.decentralchain.state.diffs.BlockDiffer
 import com.decentralchain.transaction.*
 import com.decentralchain.transaction.TxValidationError.{BlockAppendError, BlockFromFuture, GenericError}
 import com.decentralchain.utils.Time
@@ -34,11 +35,13 @@ package object appender {
     Height(813207) -> ByteStr.decodeBase58("5uZoDnRKeWZV9Thu2nvJVZ5dBvPB7k2gvpzFD618FMXCbBVBMN2rRyvKBZBhAGnGdgeh2LXEeSr9bJqruJxngsE7").get
   )
 
-  private def responseToSnapshot(block: Block, height: Height)(s: BlockSnapshotResponse): BlockSnapshot =
-    BlockSnapshot(
-      block.id(),
-      block.transactionData.zip(s.snapshots).map { case (tx, pbs) => PBSnapshots.fromProtobuf(pbs, tx.id(), height) }
-    )
+  private def responseToSnapshot(block: Block, height: Height)(s: BlockSnapshotResponse): Either[ValidationError, BlockSnapshot] =
+    BlockDiffer.checkSnapshotCount(block.transactionData.size, s.snapshots.size).map { _ =>
+      BlockSnapshot(
+        block.id(),
+        block.transactionData.zip(s.snapshots).map { case (tx, pbs) => PBSnapshots.fromProtobuf(pbs, tx.id(), height) }
+      )
+    }
 
   /** @return generatorBalances before newBlock
     */
@@ -116,14 +119,15 @@ package object appender {
       (hitSource, balances) <-
         if (verify) validateBlock(blockchain, pos, time, data.generatorSet)(block, data.parentHeight)
         else pos.validateGenerationSignature(block).map(_ -> Seq.empty)
-      applyResult <-
+      blockSnapshot <- snapshot.traverse(responseToSnapshot(block, Height(blockchain.height + 1)))
+      applyResult   <-
         metrics.appendBlock
           .measureSuccessful(
             blockchainUpdater
               .processBlock(
                 block,
                 hitSource,
-                snapshot.map(responseToSnapshot(block, Height(blockchain.height + 1))),
+                blockSnapshot,
                 balances,
                 challengedHitSource = None,
                 verify,
@@ -216,13 +220,15 @@ package object appender {
         if (verify) validateBlock(blockchain, pos, time, data.generatorSet)(block, data.parentHeight)
         else pos.validateGenerationSignature(block).map(_ -> Seq.empty)
 
+      blockSnapshot <- snapshot.traverse(responseToSnapshot(block, Height(blockchain.height + 1)))
+
       applyResult <-
         metrics.appendBlock
           .measureSuccessful(
             blockchainUpdater.processBlock(
               block,
               hitSource,
-              snapshot.map(responseToSnapshot(block, Height(blockchain.height + 1))),
+              blockSnapshot,
               balances,
               Some(challengedHitSource),
               verify,

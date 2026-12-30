@@ -44,6 +44,9 @@ object TxValidationError {
     def apply(ex: Throwable): GenericError = new GenericError(ex.getMessage)
   }
 
+  /** A peer served a snapshot list whose length differs from the block's transaction list: the peer's fault, not the block's. */
+  case class SnapshotCountMismatch(transactions: Int, snapshots: Int) extends ValidationError
+
   case class InvalidSignature(entity: Signed, details: Option[InvalidSignature] = None) extends ValidationError {
     override def toString: String = s"InvalidSignature(${entity.toString + " reason: " + details})"
   }

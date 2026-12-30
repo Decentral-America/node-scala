@@ -12,7 +12,7 @@ import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult
 import com.decentralchain.state.BlockchainUpdaterImpl.BlockApplyResult.{Applied, Ignored}
 import com.decentralchain.state.{BlockEndorser, Blockchain}
 import com.decentralchain.transaction.BlockchainUpdater
-import com.decentralchain.transaction.TxValidationError.{BlockAppendError, GenericError, InvalidSignature, InvalidStateHash}
+import com.decentralchain.transaction.TxValidationError.{BlockAppendError, GenericError, InvalidSignature, InvalidStateHash, SnapshotCountMismatch}
 import com.decentralchain.utils.{ScorexLogging, Time}
 import com.decentralchain.utx.UtxPool
 import io.netty.channel.Channel
@@ -97,6 +97,8 @@ object BlockAppender extends ScorexLogging {
         }
       case Left(is: InvalidSignature) =>
         Task(peerDatabase.blacklistAndClose(ch, s"Could not append $newBlock: $is"))
+      case Left(scm: SnapshotCountMismatch) =>
+        Task(peerDatabase.blacklistAndClose(ch, s"Could not append $newBlock: $scm"))
       case Left(ish: InvalidStateHash) =>
         peerDatabase.blacklistAndClose(ch, s"Could not append $newBlock: $ish")
 

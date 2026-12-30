@@ -60,12 +60,14 @@ object BlockDiffer {
       txSignParCheck: Boolean = true
   ): Either[ValidationError, Result] = {
     challengedHitSource match {
-      case Some(hs) if snapshot.isEmpty =>
+      case Some(hs) =>
+        // The challenge is legitimate only if the original block, executed in full, has a wrong state hash. This holds on
+        // the light node path too: a served snapshot belongs to the challenging block and proves nothing about the original.
         fromBlockTraced(
           blockchain,
           maybePrevBlock,
           block.toOriginal,
-          snapshot,
+          None,
           constraint,
           hs,
           loadCacheData,
@@ -187,6 +189,7 @@ object BlockDiffer {
       r <- snapshot match {
         case Some(BlockSnapshot(_, txSnapshots)) =>
           for {
+            _ <- TracedResult(checkSnapshotCount(block.transactionData.size, txSnapshots.size))
             _ <- TracedResult(validateCommitmentsOnSnapshotPath(blockchainWithNewBlock, block.transactionData))
           } yield apply(blockchainWithNewBlock, prevStateHash, initSnapshot, stateHeight >= ngHeight, block.transactionData, txSnapshots)
         case None =>
@@ -304,6 +307,7 @@ object BlockDiffer {
           // Same rogue-key exposure as the key-block snapshot branch in fromBlock, reachable by the
           // same light-node population -- see validateCommitmentsOnSnapshotPath.
           for {
+            _ <- TracedResult(checkSnapshotCount(micro.transactionData.size, txSnapshots.size))
             _ <- TracedResult(validateCommitmentsOnSnapshotPath(blockchain, micro.transactionData))
           } yield apply(blockchain, prevStateHash, StateSnapshot.empty, hasNg = true, micro.transactionData, txSnapshots)
         case None =>
@@ -638,6 +642,10 @@ object BlockDiffer {
       }
   }
 
+  /** A peer-supplied snapshot list is zipped with the transactions, which would silently drop the excess of either one. */
+  private[state] def checkSnapshotCount(transactions: Int, snapshots: Int): Either[ValidationError, Unit] =
+    Either.cond(transactions == snapshots, (), SnapshotCountMismatch(transactions, snapshots))
+
   /** Security-critical re-validation for the light-node (peer-supplied snapshot) path.
     *
     * The snapshot branch of [[fromBlock]] folds a serving peer's per-transaction snapshots straight
@@ -680,9 +688,8 @@ object BlockDiffer {
     *     peer's snapshot and `TxMeta.Status.fromProtobuf` maps ANY unrecognized value to `Elided`
     *     (`case _ => Elided`);
     *   - keying off `hasChallenge` (`block.header.challengedHeader.isDefined`) failed too: the block
-    *     header is peer-supplied, and the challenge-legitimacy re-derivation in [[fromBlock]] is
-    *     gated on `snapshot.isEmpty`, so on the snapshot path a declared challenge is NEVER verified.
-    *     A peer that wins a normal PoS slot can simply set `challengedHeader` to disable the check.
+    *     header is peer-supplied. [[fromBlock]] verifies a declared challenge only for callers that pass
+    *     `challengedHitSource`, and this check does not depend on that.
     *
     * Neither is caught downstream: `TxStateSnapshotHashBuilder` excludes `nextCommittedGenerators`
     * from the per-tx hash by design, and the snapshot fold merges `txSnapshot` unconditionally (only

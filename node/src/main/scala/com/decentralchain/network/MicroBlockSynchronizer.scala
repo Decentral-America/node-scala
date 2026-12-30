@@ -22,7 +22,7 @@ object MicroBlockSynchronizer extends ScorexLogging {
 
   def apply(
       settings: MicroblockSynchronizerSettings,
-      isLightMode: Boolean,
+      useSnapshots: Coeval[Boolean],
       peerDatabase: PeerDatabase,
       lastBlockIdEvents: Observable[ByteStr],
       microblockInvs: ChannelObservable[MicroBlockInv],
@@ -146,44 +146,37 @@ object MicroBlockSynchronizer extends ScorexLogging {
       }
     }
 
-    val observable = if (isLightMode) {
-      mbResponsesObservable
-        .mapEval {
-          case (ch, mbd @ MicroblockData(Some(mbInv), _, _)) =>
-            Task.evalAsync {
-              requestData(mbInv.totalBlockId, ch -> mbd, waitingForSnapshot, receivedSnapshots, MicroSnapshotRequest.apply, "microblock snapshot")
-            }
-          case _ => Task.unit
-        }
-        .executeOn(scheduler)
-        .logErr
-        .subscribe()
+    // Without snapshots a microblock is passed on as is and executed in full
+    val withoutSnapshot = mbResponsesObservable.flatMap {
+      case (ch, mbd @ MicroblockData(Some(mbInv), _, _)) if useSnapshots() =>
+        requestData(mbInv.totalBlockId, ch -> mbd, waitingForSnapshot, receivedSnapshots, MicroSnapshotRequest.apply, "microblock snapshot")
+        Observable.empty
+      case (ch, mbd) => Observable((ch, mbd, None))
+    }
 
-      microblockSnapshots.observeOn(scheduler).flatMap { case (ch, snapshot) =>
-        BlockStats.received(ch, snapshot.totalBlockId)
-        Option(receivedSnapshots.getIfPresent(snapshot.totalBlockId)) match {
-          case Some(_) =>
-            waitingForSnapshot.invalidate(snapshot.totalBlockId)
-            log.trace(s"${id(ch)} Received snapshot for processed microblock ${snapshot.totalBlockId}, ignoring")
-            Observable.empty
-          case None =>
-            Option(waitingForSnapshot.getIfPresent(snapshot.totalBlockId)) match {
-              case Some((mbdCh, mbd)) =>
-                receivedSnapshots.put(snapshot.totalBlockId, dummy)
-                waitingForSnapshot.invalidate(snapshot.totalBlockId)
-                log.trace(s"${id(ch)} Received microblock snapshot ${snapshot.totalBlockId}, as expected")
-                Observable((mbdCh, mbd, Some(ch -> snapshot)))
-              case None =>
-                log.trace(s"${id(ch)} Received unexpected snapshot ${snapshot.totalBlockId}")
-                Observable.empty
-            }
-        }
-      }
-    } else {
-      mbResponsesObservable.map { case (ch, mbData) =>
-        (ch, mbData, None)
+    val withSnapshot = microblockSnapshots.observeOn(scheduler).flatMap { case (ch, snapshot) =>
+      BlockStats.received(ch, snapshot.totalBlockId)
+      Option(receivedSnapshots.getIfPresent(snapshot.totalBlockId)) match {
+        case Some(_) =>
+          waitingForSnapshot.invalidate(snapshot.totalBlockId)
+          log.trace(s"${id(ch)} Received snapshot for processed microblock ${snapshot.totalBlockId}, ignoring")
+          Observable.empty
+        case None =>
+          Option(waitingForSnapshot.getIfPresent(snapshot.totalBlockId)) match {
+            case Some((mbdCh, mbd)) if useSnapshots() =>
+              receivedSnapshots.put(snapshot.totalBlockId, dummy)
+              waitingForSnapshot.invalidate(snapshot.totalBlockId)
+              log.trace(s"${id(ch)} Received microblock snapshot ${snapshot.totalBlockId}, as expected")
+              Observable((mbdCh, mbd, Some(ch -> snapshot)))
+            case _ =>
+              log.trace(s"${id(ch)} Received unexpected snapshot ${snapshot.totalBlockId}")
+              Observable.empty
+          }
       }
     }
+
+    val observable: Observable[(Channel, MicroblockData, Option[(Channel, MicroBlockSnapshotResponse)])] =
+      Observable(withoutSnapshot, withSnapshot).mergeMap(identity)
 
     (observable, cacheSizesReporter)
   }

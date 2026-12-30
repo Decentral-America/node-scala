@@ -36,7 +36,7 @@ object RxExtensionLoader extends ScorexLogging {
   def apply(
       syncTimeOut: FiniteDuration,
       processedBlocksCacheTimeout: FiniteDuration,
-      isLightMode: Boolean,
+      useSnapshots: Coeval[Boolean],
       blacklistOnScoreMismatch: Boolean,
       lastBlockIds: Coeval[Seq[ByteStr]],
       peerDatabase: PeerDatabase,
@@ -147,9 +147,10 @@ object RxExtensionLoader extends ScorexLogging {
               } else {
                 log.trace(s"${id(ch)} Requesting ${unknown.size} blocks")
                 val blacklistingAsync = scheduleBlacklist(ch, "Timeout loading first requested block").runAsyncLogErr
+                val requestSnapshots  = useSnapshots()
                 unknown.foreach { s =>
                   ch.write(GetBlock(s))
-                  if (isLightMode) ch.write(GetSnapshot(s))
+                  if (requestSnapshots) ch.write(GetSnapshot(s))
                 }
                 ch.flush()
                 state.withLoaderState(
@@ -158,7 +159,7 @@ object RxExtensionLoader extends ScorexLogging {
                     unknown,
                     unknown.toSet,
                     Set.empty,
-                    if (isLightMode) unknown.toSet else Set.empty,
+                    if (requestSnapshots) unknown.toSet else Set.empty,
                     Map.empty,
                     blacklistingAsync
                   )
@@ -188,7 +189,7 @@ object RxExtensionLoader extends ScorexLogging {
           } else {
             val blacklistAsync = scheduleBlacklist(
               ch,
-              timeoutMsg(isLightMode, updatedExpectedBlocks.size, expectedSnapshots.size, requested)
+              timeoutMsg(useSnapshots(), updatedExpectedBlocks.size, expectedSnapshots.size, requested)
             ).runAsyncLogErr
 
             state.withLoaderState(
@@ -205,7 +206,7 @@ object RxExtensionLoader extends ScorexLogging {
           }
         case _ =>
           BlockStats.received(block, BlockStats.Source.Broadcast, ch)
-          if (!isLightMode || block.transactionData.isEmpty) {
+          if (!useSnapshots() || block.transactionData.isEmpty) {
             simpleBlocksWithSnapshot.onNext((ch, block, None))
           } else {
             val blockId = block.id()
@@ -219,7 +220,7 @@ object RxExtensionLoader extends ScorexLogging {
     }
 
     def onSnapshot(state: State, ch: Channel, snapshot: BlockSnapshotResponse): State = {
-      if (isLightMode) {
+      if (useSnapshots()) {
         state.loaderState match {
           case LoaderState.ExpectingBlocksWithSnapshots(c, requested, expectedBlocks, receivedBlocks, expectedSnapshots, receivedSnapshots, _)
               if c.channel == ch && expectedSnapshots.contains(snapshot.blockId) =>
@@ -235,7 +236,7 @@ object RxExtensionLoader extends ScorexLogging {
             } else {
               val blacklistAsync = scheduleBlacklist(
                 ch,
-                timeoutMsg(isLightMode, expectedBlocks.size, updatedExpectedSnapshots.size, requested)
+                timeoutMsg(true, expectedBlocks.size, updatedExpectedSnapshots.size, requested)
               ).runAsyncLogErr
               state.withLoaderState(
                 LoaderState.ExpectingBlocksWithSnapshots(
@@ -355,10 +356,10 @@ object RxExtensionLoader extends ScorexLogging {
     (simpleBlocksWithSnapshot, Coeval.eval(stateValue), RxExtensionLoaderShutdownHook(extensions, simpleBlocksWithSnapshot))
   }
 
-  private def timeoutMsg(isLightMode: Boolean, totalLeftBlocks: Int, totalLeftSnapshots: Int, requested: Seq[BlockId]): String = {
-    val snapshotShortMsg = if (isLightMode) " or snapshots" else ""
+  private def timeoutMsg(withSnapshots: Boolean, totalLeftBlocks: Int, totalLeftSnapshots: Int, requested: Seq[BlockId]): String = {
+    val snapshotShortMsg = if (withSnapshots) " or snapshots" else ""
     val snapshotsInfo    =
-      if (isLightMode)
+      if (withSnapshots)
         s", non-received snapshots: ${if (totalLeftSnapshots == 1) s"one=${requested.last.trim}" else s"total=$totalLeftSnapshots"}"
       else ""
     s"Timeout loading one of requested blocks$snapshotShortMsg, non-received blocks: ${

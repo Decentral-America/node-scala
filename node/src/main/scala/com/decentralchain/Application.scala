@@ -769,9 +769,12 @@ class Application(val actorSystem: ActorSystem, val settings: DCCSettings, confi
       timeoutSubject,
       scoreObserverScheduler
     )
+    // Peer snapshots are checked against the block state hash, which exists only once LightNode block fields are supported
+    val useSnapshots = Coeval(settings.enableLightMode && blockchainUpdater.supportsLightNodeBlockFields(blockchainUpdater.height + 1))
+
     val (microblockDataWithSnapshot, mbSyncCacheSizes) = MicroBlockSynchronizer(
       settings.synchronizationSettings.microBlockSynchronizer,
-      settings.enableLightMode,
+      useSnapshots,
       peerDatabase,
       lastBlockInfo.map(_.id),
       messageObserver.microblockInvs,
@@ -792,7 +795,7 @@ class Application(val actorSystem: ActorSystem, val settings: DCCSettings, confi
     val (newBlocksWithSnapshot, extLoaderState, _) = RxExtensionLoader(
       settings.synchronizationSettings.synchronizationTimeout,
       settings.synchronizationSettings.processedBlocksCacheTimeout,
-      settings.enableLightMode,
+      useSnapshots,
       settings.synchronizationSettings.blacklistOnScoreMismatch,
       Coeval(blockchainUpdater.lastBlockIds(settings.synchronizationSettings.maxRollback)),
       peerDatabase,

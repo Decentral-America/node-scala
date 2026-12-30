@@ -90,8 +90,8 @@ object ExtensionAppender extends ScorexLogging {
                       .collectFirst { case ((b, Left(e)), i) => (i, b, e) }
                       .fold[Either[ValidationError, Unit]](Right(())) { case (i, declinedBlock, e) =>
                         e match {
-                          case _: TxValidationError.BlockFromFuture =>
-                          case _                                    => invalidBlocks.add(declinedBlock.id(), e)
+                          case _: TxValidationError.BlockFromFuture | _: TxValidationError.SnapshotCountMismatch =>
+                          case _ => invalidBlocks.add(declinedBlock.id(), e)
                         }
 
                         newBlocks.view

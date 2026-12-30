@@ -1109,7 +1109,7 @@ class RocksDBWriter(
           rollbackAssetsInfo(rw, currentHeight)
 
           val blockTxs = loadTransactions(currentHeight, rdb)
-          blockTxs.view.zipWithIndex.foreach { case ((_, tx), idx) =>
+          blockTxs.view.zipWithIndex.foreach { case ((txMeta, tx), idx) =>
             val num = TxNum(idx.toShort)
             (tx: @unchecked) match {
               case _: GenesisTransaction                                                       => // genesis transaction can not be rolled back
@@ -1141,8 +1141,11 @@ class RocksDBWriter(
                 rw.delete(Keys.invokeScriptResult(currentHeight, num, rdb.apiHandle))
 
               case tx: CreateAliasTransaction =>
-                rw.delete(Keys.addressIdOfAlias(tx.alias))
-                aliasesToInvalidate += tx.alias
+                // An elided transaction never wrote its alias, which may belong to another account
+                if (txMeta.status != TxMeta.Status.Elided) {
+                  rw.delete(Keys.addressIdOfAlias(tx.alias))
+                  aliasesToInvalidate += tx.alias
+                }
               case tx: ExchangeTransaction =>
                 ordersToInvalidate += rollbackOrderFill(rw, tx.buyOrder.id(), currentHeight)
                 ordersToInvalidate += rollbackOrderFill(rw, tx.sellOrder.id(), currentHeight)
