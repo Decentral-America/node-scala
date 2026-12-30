@@ -6,7 +6,7 @@ import com.decentralchain.consensus.hotstuff.HotStuffQuorum
 import com.decentralchain.crypto.bls.BlsKeyPair
 import com.decentralchain.it.api.AsyncNetworkApi.*
 import com.decentralchain.it.api.SyncHttpApi.*
-import com.decentralchain.network.HotStuffVote
+import com.decentralchain.network.{HotStuffVote, HotStuffVoteSpec, RawBytes}
 import com.decentralchain.state.{GenerationPeriod, Height}
 import io.decentralchain.protobuf.block.HotStuffPhase
 import play.api.libs.json.{JsArray, Json}
@@ -57,7 +57,9 @@ class CrossPeriodEquivocationTestSuite extends HotStuffFourNodeSuite {
       HotStuffVote(view, phase, blockId, Height(height), index, ByteStr(sig.arr), current.index)
     }
 
-    hsNodes.foreach(n => Await.result(n.sendByNetwork(vote(1), vote(2)), 30.seconds))
+    // The test client's codec sends only raw frames.
+    val frames = Seq(vote(1), vote(2)).map(RawBytes.from(HotStuffVoteSpec, _))
+    hsNodes.foreach(n => Await.result(n.sendByNetwork(frames*), 30.seconds))
 
     val window = next.start.toInt until next.start.toInt + PeriodLength / 2
     leader.waitForHeight(Height(window.end), 5.minutes)
