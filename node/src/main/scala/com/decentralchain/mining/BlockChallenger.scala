@@ -204,7 +204,7 @@ class BlockChallengerImpl(
         blockWithoutChallengeAndStateHash,
         hitSource,
         0,
-        blockchainUpdater.computeNextReward,
+        blockchainUpdater.referencedBlockchain(challengedBlock.header.reference).lastBlockReward,
         None
       )
       initialBlockSnapshot <- BlockDiffer.createInitialBlockSnapshot(blockchainUpdater, challengedBlock.header.reference, bestMinerAccount.toAddress)
