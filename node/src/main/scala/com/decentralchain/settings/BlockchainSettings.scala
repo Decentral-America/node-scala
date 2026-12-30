@@ -93,7 +93,10 @@ case class FunctionalitySettings(
     finalityHardeningHeight: Int = 0,
     // First height at which a block at the start of a generation period may carry a HotStuff equivocation proof from
     // the period before it (AUD-106, see state.HotStuffCrossPeriod). Int.MaxValue = never.
-    hotStuffCrossPeriodEvidenceHeight: Int = Int.MaxValue
+    hotStuffCrossPeriodEvidenceHeight: Int = Int.MaxValue,
+    // First height at which the last block of a generation period must carry committedGeneratorsHash (ECO-2461).
+    // Below it, and on every other height, a missing hash is accepted. Int.MaxValue = off; 0 = from genesis.
+    enforceCommittedGeneratorsHashFromHeight: Int = Int.MaxValue
 ) {
   val allowLeasedBalanceTransferUntilHeight: Int              = blockVersion3AfterHeight
   val allowTemporaryNegativeUntil: Long                       = lastTimeBasedForkParameter

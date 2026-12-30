@@ -190,6 +190,64 @@ class BlockChallengeTest
     }
   }
 
+  property("ECO-2461. Challenging block at an enforced period boundary keeps the challenged committedGeneratorsHash") {
+    val challengedMiner  = TxHelpers.signer(1)
+    val challengingMiner = Wallet.generateNewAccount(Domain.DefaultWalletSeed, 0)
+    // DeterministicFinality from genesis, period length 10: height 10 is the first boundary
+    val testSettings = settings
+      .addFeatures(BlockchainFeatures.DeterministicFinality)
+      .configure(_.copy(generationPeriodLength = 10, enforceCommittedGeneratorsHashFromHeight = 10))
+
+    withDomain(testSettings, balances = AddrWithBalance.enoughBalances(challengedMiner, challengingMiner)) { d =>
+      d.wallet.generateNewAccount()
+      val nextPeriod = d.blockchain.currentGenerationPeriod.value.next.start
+      d.appendBlock(
+        TxHelpers.commitToGeneration(nextPeriod, challengedMiner),
+        TxHelpers.commitToGeneration(nextPeriod, challengingMiner)
+      )
+      while (d.blockchain.height < 9) d.appendBlock()
+
+      val committedHash = BlockDiffer.expectedCommittedGeneratorsHash(d.blockchain, Height(10))
+      committedHash shouldBe defined
+
+      val unsignedHash = d.createBlock(
+        Block.ProtoBlockVersion,
+        txs = Nil,
+        strictTime = true,
+        generator = challengedMiner,
+        stateHash = Some(Some(invalidStateHash)),
+        timestamp = Some(Long.MaxValue)
+      )
+      val originalBlock = Block
+        .buildAndSign(
+          unsignedHash.header.version,
+          unsignedHash.header.timestamp,
+          unsignedHash.header.reference,
+          unsignedHash.header.baseTarget,
+          unsignedHash.header.generationSignature,
+          unsignedHash.transactionData,
+          challengedMiner,
+          unsignedHash.header.featureVotes,
+          unsignedHash.header.rewardVote,
+          unsignedHash.header.stateHash,
+          unsignedHash.header.challengedHeader,
+          unsignedHash.header.finalizationVoting,
+          committedHash
+        )
+        .explicitGet()
+
+      appendAndCheck(originalBlock, d) { block =>
+        block.header.challengedHeader shouldBe defined
+        block.header.committedGeneratorsHash shouldBe committedHash
+        block.signatureValid() shouldBe true
+        block.toOriginal.signature shouldBe originalBlock.signature
+        block.toOriginal.id() shouldBe originalBlock.id()
+        d.blockchain.height shouldBe 10
+        d.lastBlock.id() shouldBe block.id()
+      }
+    }
+  }
+
   property("NODE-886. Consensus data for challenging block should be calculated for each mining account from wallet") {
     val challengedMiner = TxHelpers.signer(1)
     withDomain(settings, balances = AddrWithBalance.enoughBalances(TxHelpers.defaultSigner, challengedMiner)) { d =>

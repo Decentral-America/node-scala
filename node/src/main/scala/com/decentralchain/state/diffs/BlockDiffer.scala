@@ -213,50 +213,32 @@ object BlockDiffer {
     } yield r
   }
 
-  // Blocks mined before the committedGeneratorsHash feature existed have this field unset
-  // (None) at period boundaries. Rejecting None as a mismatch would break sync for every
-  // historic boundary block, so validation is deliberately asymmetric:
-  //   - None      => always accepted, UNCONDITIONALLY, forever (see caveat below)
-  //   - Some(h)   => strictly validated: boundary blocks must carry the correct hash,
-  //                  non-boundary blocks must not carry one at all.
-  //
-  // IMPORTANT CAVEAT (confirmed by adversarial review, not yet closed): because None is
-  // accepted at every height with no feature-activation cutover, this check currently
-  // provides NO real enforcement -- any producer (outdated, buggy, or malicious) can omit
-  // the field at a real boundary and every other node accepts the block regardless.
-  // Committee integrity at boundaries is therefore NOT yet actually guaranteed by this
-  // mechanism on its own. This is a known, pre-existing gap in the original (recovered)
-  // design, already flagged as deferred hardening ("make committedGeneratorsHash mandatory
-  // at period-boundary heights once all producers are upgraded" -- not a regression
-  // introduced here. Closing it requires a coordinated activation-height rollout (a None at
-  // a boundary should become a hard rejection once all producers are confirmed upgraded),
-  // which is a rollout/governance decision, not purely a code change -- tracked as a
-  // follow-up, intentionally not implemented in this change.
+  /** The committedGeneratorsHash a block at `height` must carry if it carries one: defined only at the last height of a
+    * generation period (period.end, anchored to the DeterministicFinality activation height, so not
+    * "height % generationPeriodLength"), over the generators committed for the next period.
+    */
+  private[decentralchain] def expectedCommittedGeneratorsHash(blockchain: Blockchain, height: Height): Option[ByteStr] =
+    blockchain.generationPeriodOf(height).filter(_.end == height).map { period =>
+      val validators = blockchain.committedGenerators(period.next).sortBy(_._1.toString)
+      ByteStr(crypto.fastHash(validators.flatMap { case (addr, blsKey) => addr.bytes ++ blsKey.arr }.toArray))
+    }
+
+  // A present hash is always validated: it must be the expected one at a period boundary and absent elsewhere.
+  // A missing hash is rejected only at a boundary at or above enforceCommittedGeneratorsHashFromHeight; blocks
+  // below it (all history mined before the field existed) stay valid. See docs/decision-committed-generators-hash.md.
   private def checkCommittedGeneratorsHash(
       blockchain: Blockchain,
       height: Height,
       actual: Option[ByteStr]
-  ): TracedResult[ValidationError, Unit] =
-    actual match {
-      case None             => TracedResult(Right(()))
-      case Some(actualHash) =>
-        // A period boundary is the LAST height of a GenerationPeriod (period.end), not simply
-        // "height % generationPeriodLength == 0" -- see the matching comment in Miner.scala for
-        // why the naive modulo check is wrong on any chain where DeterministicFinality activates
-        // at a non-zero, non-period-aligned height.
-        val expected =
-          blockchain.generationPeriodOf(height).filter(_.end == height).map { period =>
-            val validators = blockchain.committedGenerators(period.next).sortBy(_._1.toString)
-            ByteStr(crypto.fastHash(validators.flatMap { case (addr, blsKey) => addr.bytes ++ blsKey.arr }.toArray))
-          }
-        TracedResult(
-          Either.cond(
-            expected.contains(actualHash),
-            (),
-            GenericError(s"committedGeneratorsHash mismatch at height $height: expected $expected, got $actual")
-          )
-        )
+  ): TracedResult[ValidationError, Unit] = {
+    lazy val expected = expectedCommittedGeneratorsHash(blockchain, height)
+    val required      = height.toInt >= blockchain.settings.functionalitySettings.enforceCommittedGeneratorsHashFromHeight
+    val valid         = actual match {
+      case None             => !required || expected.isEmpty
+      case Some(actualHash) => expected.contains(actualHash)
     }
+    TracedResult(Either.cond(valid, (), GenericError(s"committedGeneratorsHash mismatch at height $height: expected $expected, got $actual")))
+  }
 
   def fromMicroBlock(
       blockchain: Blockchain,
@@ -658,7 +640,7 @@ object BlockDiffer {
     * That is not caught by any downstream check:
     *   - the state hash is computed OVER the peer's own snapshot, so it matches whatever the peer
     *     sent (and `nextCommittedGenerators` is excluded from the per-tx hash entirely);
-    *   - `committedGeneratorsHash` is optional (`None` is accepted unconditionally at every
+    *   - `committedGeneratorsHash` is optional unless enforced (below the enforcement height `None` is accepted at every
     *     height), so it provides no enforcement of its own;
     *   - persistence reads the key from `txn.endorserPublicKey` (see `Caches.scala`), i.e. straight
     *     off the unvalidated transaction.

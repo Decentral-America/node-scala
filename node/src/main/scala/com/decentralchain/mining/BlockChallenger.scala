@@ -194,7 +194,8 @@ class BlockChallengerImpl(
         blockRewardVote(settings),
         stateHash = None,
         challengedHeader = None,
-        finalizationVoting = challengedFinalizationVoting
+        finalizationVoting = challengedFinalizationVoting,
+        committedGeneratorsHash = challengedBlock.header.committedGeneratorsHash
       )
       hitSource <- pos.validateGenerationSignature(blockWithoutChallengeAndStateHash)
       blockchainWithNewBlock = SnapshotBlockchain(
@@ -243,7 +244,10 @@ class BlockChallengerImpl(
             challengedFinalizationVoting
           )
         ),
-        finalizationVoting = None
+        finalizationVoting = None,
+        // ChallengedHeader has no field for it: the original header is rebuilt from this one, so the hash must be the
+        // challenged block's own, or its signature no longer verifies.
+        committedGeneratorsHash = challengedBlock.header.committedGeneratorsHash
       )
     } yield {
       log.debug(s"Forged challenging block $challengingBlock")

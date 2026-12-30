@@ -10,6 +10,7 @@ import com.decentralchain.crypto.DigestLength
 import com.decentralchain.db.WithDomain
 import com.decentralchain.db.WithState.AddrWithBalance
 import com.decentralchain.features.BlockchainFeatures
+import com.decentralchain.history.defaultSigner
 import com.decentralchain.lagonaki.mocks.TestBlock
 import com.decentralchain.lagonaki.mocks.TestBlock.BlockWithSigner
 import com.decentralchain.mining.MiningConstraint
@@ -332,6 +333,83 @@ class BlockDifferTest extends FreeSpec with WithDomain {
             wrongHeight5.header.generationSignature,
             verify = false
           ) shouldBe a[Left[?, ?]]
+        }
+      }
+
+      // ECO-2461. Same setup as above: period boundaries are 5, 7, 9, ...; enforcement starts at 7.
+      "committedGeneratorsHash is mandatory at period boundaries from the enforcement height" in {
+        val settings = TransactionStateSnapshot
+          .configure(_.copy(generationPeriodLength = 2, enforceCommittedGeneratorsHashFromHeight = 7))
+          .setFeaturesHeight(BlockchainFeatures.DeterministicFinality -> 3)
+        val correct = Some(ByteStr(crypto.fastHash(Array.emptyByteArray)))
+        val wrong   = Some(ByteStr.fill(DigestLength)(9))
+
+        withDomain(settings) { d =>
+          def diff(hash: Option[ByteStr]) = {
+            val candidate = d.createBlock(Block.ProtoBlockVersion, Nil)
+            val block     = candidate.copy(header = candidate.header.copy(committedGeneratorsHash = hash))
+            BlockDiffer.fromBlock(
+              d.blockchain,
+              Some(d.lastBlock),
+              block,
+              None,
+              MiningConstraint.Unlimited,
+              block.header.generationSignature,
+              verify = false
+            )
+          }
+          // appends through the normal path, signed with the given hash
+          def append(hash: Option[ByteStr]): Unit = {
+            val b = d.createBlock(Block.ProtoBlockVersion, Nil)
+            d.appendBlock(
+              Block
+                .buildAndSign(
+                  b.header.version,
+                  b.header.timestamp,
+                  b.header.reference,
+                  b.header.baseTarget,
+                  b.header.generationSignature,
+                  b.transactionData,
+                  defaultSigner,
+                  b.header.featureVotes,
+                  b.header.rewardVote,
+                  b.header.stateHash,
+                  b.header.challengedHeader,
+                  b.header.finalizationVoting,
+                  hash
+                )
+                .explicitGet()
+            )
+          }
+
+          while (d.blockchain.height < 4) d.appendBlock()
+          // height 5, boundary below the enforcement height: absent and present are accepted, wrong is not
+          diff(None) should beRight
+          diff(correct) should beRight
+          diff(wrong) should produce("committedGeneratorsHash mismatch")
+          append(None)
+
+          // height 6, not a boundary
+          diff(None) should beRight
+          append(None)
+
+          // height 7, boundary at the enforcement height
+          diff(None) should produce("committedGeneratorsHash mismatch at height 7")
+          diff(wrong) should produce("committedGeneratorsHash mismatch")
+          diff(correct) should beRight
+          d.appendBlockE(d.createBlock(Block.ProtoBlockVersion, Nil)) should produce("committedGeneratorsHash mismatch at height 7")
+          d.blockchain.height shouldBe 6
+          append(correct)
+
+          // height 8, not a boundary, above the enforcement height
+          diff(None) should beRight
+          diff(correct) should produce("committedGeneratorsHash mismatch")
+          append(None)
+
+          // height 9, boundary above the enforcement height
+          diff(None) should produce("committedGeneratorsHash mismatch at height 9")
+          append(correct)
+          d.blockchain.height shouldBe 9
         }
       }
 
